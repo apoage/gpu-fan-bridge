@@ -57,6 +57,7 @@ set_write() { echo "$1" > "$TMP/write"; }
 duties()     { [ -f "$TMP/log"      ] && tr '\n' ' ' < "$TMP/log"      | sed 's/ $//'; }
 attempts()   { [ -f "$TMP/attempts" ] && tr '\n' ' ' < "$TMP/attempts" | sed 's/ $//'; }
 n_attempts() { [ -f "$TMP/attempts" ] && wc -l < "$TMP/attempts" | tr -d ' ' || echo 0; }
+n_writes()   { [ -f "$TMP/log"      ] && wc -l < "$TMP/log"      | tr -d ' ' || echo 0; }
 start_fresh() { rm -f "$TMP/log" "$TMP/attempts" "$TMP/reads" "$TMP/state"; set_write ok; : > "$TMP/out"; }
 
 # --- driving the daemon ------------------------------------------------------
@@ -65,14 +66,23 @@ start_with()    {   # $1 = "FB_X=v" to pass in addition
   FB_DRY=0 FB_ONCE=0 FB_CONF="$TMP/conf" env "$1" "$NEW" > "$TMP/out" 2>&1 & PID=$!
 }
 stop_daemon()   { kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=; }
-wait_attempts() {   # wait until $1 attempts in TOTAL; the daemon keeps running
+# Two things can be waited for:
+#   attempts = the daemon tried to write (a failed write is an attempt too)
+#   writes   = the daemon wrote successfully
+# A case must wait for the one it asserts on. Waiting for an attempt and then
+# asserting on a write is a race: the daemon may not have recorded it yet.
+wait_attempts() {   # until $1 attempts in total; the daemon keeps running
   local n=$1 i
   for ((i=0;i<600;i++)); do [ "$(n_attempts)" -ge "$n" ] && return 0; sleep 0.01; done
   return 1
 }
-run_until_attempts() {   # wait for $1 attempts in total, THEN stop the daemon
-  wait_attempts "$1"; stop_daemon
+wait_writes() {     # until $1 successful writes in total; the daemon keeps running
+  local n=$1 i
+  for ((i=0;i<600;i++)); do [ "$(n_writes)" -ge "$n" ] && return 0; sleep 0.01; done
+  return 1
 }
+run_until_attempts() { wait_attempts "$1"; stop_daemon; }   # for "it kept trying" cases
+run_until_writes()   { wait_writes   "$1"; stop_daemon; }   # for "it wrote X" cases
 
 # A case that cannot even start must fail loudly. Without this a missing
 # helper makes every "nothing was written" assertion pass for free.
@@ -86,7 +96,7 @@ daemon_ran() { [ -s "$TMP/out" ] || grep -q . "$TMP/attempts" 2>/dev/null; }
 # asserting that nothing was attempted.
 
 # 1. Normal operation reaches the fan: one write, at the curve's lowest duty.
-start_fresh; set_read ok:40; start; run_until_attempts 1
+start_fresh; set_read ok:40; start; run_until_writes 1
 [ "$(duties)" = "35" ] && ok "normal: idle temp writes the curve's lowest duty" \
   || bad "normal: idle temp writes the curve's lowest duty" "35" "$(duties)"
 
@@ -104,7 +114,7 @@ else
 fi
 
 # 3. At the limit: the fail-safe duty.
-start_fresh; set_read fail; start; run_until_attempts 1
+start_fresh; set_read fail; start; run_until_writes 1
 [ "$(duties)" = "100" ] && ok "at the limit (3 failed reads): fail-safe duty 100" \
   || bad "at the limit: fail-safe duty 100" "100" "$(duties)"
 
@@ -133,12 +143,12 @@ stop_daemon
 # 6. PARTIAL blindness is escalated, not ignored: a card with one dark die is
 #    steered on for the first ticks, then treated as a failure once it
 #    persists (the dark die may be the hot one). Matches the original daemon.
-start_fresh; set_read partial:40; start; run_until_attempts 2
+start_fresh; set_read partial:40; start; run_until_writes 2
 [ "$(duties)" = "35 100" ] && ok "partial blindness: steer first, escalate when it persists (35 then 100)" \
   || bad "partial blindness: steer then escalate" "35 100" "$(duties)"
 
 # 7. A partial read that is also HOT still rises with the temperature.
-start_fresh; set_read partial:80; start; run_until_attempts 1
+start_fresh; set_read partial:80; start; run_until_writes 1
 [ "$(duties)" = "85" ] && ok "partial + hot: still rises with the temperature (85)" \
   || bad "partial + hot: still rises" "85" "$(duties)"
 
