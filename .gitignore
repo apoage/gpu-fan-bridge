@@ -1,0 +1,7 @@
+# runtime state (the daemon writes its current duty here)
+*.state
+
+# editor / OS noise
+*.bak
+*.orig
+.DS_Store

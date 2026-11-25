@@ -1,0 +1,27 @@
+[Unit]
+Description=GPU temperature -> fan duty (gpu-fan-bridge)
+# Start late: the GPU driver and the BMC interface must be up before the first
+# temperature read, or the daemon goes to its fail-safe duty on boot.
+After=multi-user.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gpu-fan-bridge /etc/gpu-fan-bridge.conf
+# A stopped daemon means fans left at their last duty. Always come back.
+Restart=always
+RestartSec=5
+# If it keeps dying (bad config), stop retrying after a while rather than
+# spinning; the journal will say why.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Hardening: the daemon only needs to run two commands and write one state file.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
