@@ -1,0 +1,1489 @@
+#!/usr/bin/env bash
+# gpu-fan-bridge-setup — Interactive TUI for hardware discovery, GPU fan pinning,
+# configuration, testing, and systemd service installation.
+#
+# Uses whiptail or dialog when available on an interactive TTY, with a clean
+# pure-terminal menu fallback so it works on minimal Linux servers and IPMI SOL.
+#
+# Usage:
+#   sudo ./setup.sh                     (from repo root)
+#   sudo gpu-fan-bridge-setup           (after install)
+#   sudo gpu-fan-bridge --setup
+#   sudo ./setup.sh --plain             (force plain TTY menu instead of whiptail/dialog)
+#   sudo ./setup.sh --config /path.conf (edit a specific config file)
+set -u
+
+# --- Resolve repo / install root through symlinks ---------------------------
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  SELF_DIR=$(cd -P "$(dirname "$SELF")" && pwd -P)
+  target=$(readlink "$SELF")
+  case "$target" in
+    /*) SELF="$target" ;;
+    *)  SELF="$SELF_DIR/$target" ;;
+  esac
+done
+SELF_DIR=$(cd -P "$(dirname "$SELF")" && pwd -P)
+ROOT=$(cd -P "$SELF_DIR/.." && pwd -P)
+
+# shellcheck disable=SC1091
+. "$ROOT/lib/common.sh"
+
+warn() { echo "gpu-fan-bridge-setup: $*" >&2; }
+log()  { echo "gpu-fan-bridge-setup: $*"; }
+
+# --- CLI options ------------------------------------------------------------
+CONF_PATH="/etc/gpu-fan-bridge.conf"
+INSTALL_DIR="/usr/local/share/gpu-fan-bridge"
+BIN_LINK="/usr/local/sbin/gpu-fan-bridge"
+SETUP_LINK="/usr/local/sbin/gpu-fan-bridge-setup"
+SERVICE_DEST="/etc/systemd/system/gpu-fan-bridge.service"
+UI_MODE="auto"   # auto | whiptail | dialog | plain
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plain)       UI_MODE="plain"; shift ;;
+    --whiptail)    UI_MODE="whiptail"; shift ;;
+    --dialog)      UI_MODE="dialog"; shift ;;
+    --config|-c)   CONF_PATH="${2:?missing path after $1}"; shift 2 ;;
+    -h|--help)
+      cat <<EOF
+gpu-fan-bridge-setup ${FB_VERSION} — Interactive TUI setup, fan pinning & installer
+
+Usage:
+  sudo gpu-fan-bridge-setup [options]
+
+Options:
+  -c, --config PATH   Config file to read/write (default: /etc/gpu-fan-bridge.conf)
+      --plain         Use plain numbered terminal menus instead of whiptail/dialog
+      --whiptail      Force whiptail UI
+      --dialog        Force dialog UI
+  -h, --help          Show this help
+EOF
+      exit 0
+      ;;
+    *)
+      warn "unknown option: $1 (try --help)"
+      exit 2
+      ;;
+  esac
+done
+
+# Pick UI backend
+if [ "$UI_MODE" = "auto" ]; then
+  if [ -t 0 ] && [ -t 1 ] && [ -n "${TERM:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+    if command -v whiptail >/dev/null 2>&1; then
+      UI_MODE="whiptail"
+    elif command -v dialog >/dev/null 2>&1; then
+      UI_MODE="dialog"
+    else
+      UI_MODE="plain"
+    fi
+  else
+    UI_MODE="plain"
+  fi
+fi
+
+# --- Session config state (loaded from existing config or defaults) ---------
+CFG_SENSOR=""
+CFG_CONTROLLER=""
+CFG_ATLAS_MODEL="310P3"
+CFG_NVIDIA_GPUS=""
+CFG_MULTI_SENSORS="nvidia atlas"
+CFG_HWMON_TEMP_CHANS=""
+CFG_HWMON_TEMP_OFFSET="0"
+
+CFG_ASROCK_FANS=""
+CFG_ASROCK_PROTECTED="1"
+CFG_ASROCK_MIN_DUTY="20"
+CFG_ASROCK_CUSTOM_MODES=""
+
+CFG_HUANANZHI_GROUP="0"
+
+CFG_HWMON_CHANNELS=""
+CFG_HWMON_PROTECTED=""
+CFG_HWMON_ENABLE_MANUAL="1"
+CFG_HWMON_ENABLE_AUTO="auto"
+CFG_HWMON_MIN_PWM="0"
+CFG_HWMON_MODPROBE=""
+
+CFG_RAW_MANUAL_CMD=""
+CFG_RAW_SET_DUTY=""
+CFG_RAW_AUTO_CMD=""
+CFG_RAW_DUTY_SCALE="100"
+
+CFG_CURVE="55:35 65:55 70:70 :85"
+CFG_HYST="3"
+CFG_INTERVAL="5"
+CFG_FAIL_LIMIT="3"
+CFG_FAILDUTY="100"
+CFG_FLOOR="0"
+CFG_REASSERT="12"
+CFG_ON_EXIT="keep"
+
+# Emergency restore state for active fan pulse sweep
+SWEEP_ACTIVE=0
+SWEEP_TYPE=""
+SWEEP_HWMON_PATH=""
+SWEEP_HWMON_ORIG_PWM=""
+SWEEP_HWMON_ORIG_EN=""
+
+_sweep_cleanup() {
+  [ "$SWEEP_ACTIVE" = 1 ] || return 0
+  echo "" >&2
+  echo "[SAFETY] Restoring fan state after interrupted pulse test..." >&2
+  case "$SWEEP_TYPE" in
+    asrock)
+      timeout 10 ipmitool raw 0x3a 0xd8 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 >/dev/null 2>&1 || true
+      ;;
+    huananzhi)
+      timeout 10 ipmitool raw 0x0e 0x65 1 0 >/dev/null 2>&1 || true
+      ;;
+    ipmi_raw)
+      if [ -n "${CFG_RAW_AUTO_CMD:-}" ]; then
+        # shellcheck disable=SC2086
+        timeout 10 ipmitool $CFG_RAW_AUTO_CMD >/dev/null 2>&1 || true
+      fi
+      ;;
+    hwmon)
+      if [ -n "${SWEEP_HWMON_PATH:-}" ]; then
+        [ -n "${SWEEP_HWMON_ORIG_PWM:-}" ] && [ -w "$SWEEP_HWMON_PATH" ] && echo "$SWEEP_HWMON_ORIG_PWM" > "$SWEEP_HWMON_PATH" 2>/dev/null || true
+        [ -n "${SWEEP_HWMON_ORIG_EN:-}" ] && [ -w "${SWEEP_HWMON_PATH}_enable" ] && echo "$SWEEP_HWMON_ORIG_EN" > "${SWEEP_HWMON_PATH}_enable" 2>/dev/null || true
+      fi
+      ;;
+  esac
+  SWEEP_ACTIVE=0
+}
+trap '_sweep_cleanup; exit 130' INT TERM
+
+# --- TUI primitives (whiptail / dialog / plain TTY) -------------------------
+TUI_TITLE="gpu-fan-bridge ${FB_VERSION} — Setup & Fan Pinning"
+
+ui_dims() {
+  local cols rows
+  cols=$(tput cols 2>/dev/null || echo 80)
+  rows=$(tput lines 2>/dev/null || echo 24)
+  W=$(( cols > 92 ? 86 : cols - 4 ))
+  [ "$W" -lt 60 ] && W=60
+  H=$(( rows > 28 ? 22 : rows - 3 ))
+  [ "$H" -lt 16 ] && H=16
+  MENU_H=$(( H - 8 ))
+  [ "$MENU_H" -lt 6 ] && MENU_H=6
+}
+
+ui_msg() {
+  local title=$1 body=$2
+  ui_dims
+  case "$UI_MODE" in
+    whiptail) whiptail --backtitle "$TUI_TITLE" --title "$title" --scrolltext --msgbox "$body" "$H" "$W" ;;
+    dialog)   dialog   --backtitle "$TUI_TITLE" --title "$title" --msgbox "$body" "$H" "$W" ;;
+    plain)
+      echo ""
+      echo "=== $title ==="
+      printf '%s\n' "$body"
+      echo ""
+      read -r -p "Press Enter to continue... " _
+      ;;
+  esac
+}
+
+ui_yesno() {
+  local title=$1 body=$2 default_no=${3:-0}
+  ui_dims
+  case "$UI_MODE" in
+    whiptail)
+      if [ "$default_no" = 1 ]; then
+        whiptail --backtitle "$TUI_TITLE" --title "$title" --defaultno --yesno "$body" "$H" "$W"
+      else
+        whiptail --backtitle "$TUI_TITLE" --title "$title" --yesno "$body" "$H" "$W"
+      fi
+      ;;
+    dialog)
+      if [ "$default_no" = 1 ]; then
+        dialog --backtitle "$TUI_TITLE" --title "$title" --defaultno --yesno "$body" "$H" "$W"
+      else
+        dialog --backtitle "$TUI_TITLE" --title "$title" --yesno "$body" "$H" "$W"
+      fi
+      ;;
+    plain)
+      echo ""
+      echo "=== $title ==="
+      printf '%s\n' "$body"
+      local prompt="[Y/n]" ans
+      [ "$default_no" = 1 ] && prompt="[y/N]"
+      read -r -p "$prompt: " ans
+      case "$ans" in
+        [Yy]*) return 0 ;;
+        [Nn]*) return 1 ;;
+        "") [ "$default_no" = 1 ] && return 1 || return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+}
+
+ui_input() {
+  # Usage: ui_input "Title" "Prompt" "InitialValue" -> prints result, rc 0=ok 1=cancel
+  local title=$1 prompt=$2 init=${3:-} out=""
+  ui_dims
+  case "$UI_MODE" in
+    whiptail)
+      out=$(whiptail --backtitle "$TUI_TITLE" --title "$title" --inputbox "$prompt" "$H" "$W" "$init" 3>&1 1>&2 2>&3) || return 1
+      printf '%s\n' "$out"
+      ;;
+    dialog)
+      out=$(dialog --backtitle "$TUI_TITLE" --title "$title" --inputbox "$prompt" "$H" "$W" "$init" 3>&1 1>&2 2>&3) || return 1
+      printf '%s\n' "$out"
+      ;;
+    plain)
+      echo ""
+      echo "=== $title ==="
+      printf '%s\n' "$prompt"
+      read -r -p "Value [${init}]: " out
+      [ -z "$out" ] && out="$init"
+      printf '%s\n' "$out"
+      ;;
+  esac
+}
+
+ui_menu() {
+  # Usage: ui_menu "Title" "Prompt" tag1 desc1 tag2 desc2 ... -> prints chosen tag
+  local title=$1 prompt=$2
+  shift 2
+  ui_dims
+  local out=""
+  case "$UI_MODE" in
+    whiptail)
+      out=$(whiptail --backtitle "$TUI_TITLE" --title "$title" --menu "$prompt" "$H" "$W" "$MENU_H" "$@" 3>&1 1>&2 2>&3) || return 1
+      printf '%s\n' "$out"
+      ;;
+    dialog)
+      out=$(dialog --backtitle "$TUI_TITLE" --title "$title" --menu "$prompt" "$H" "$W" "$MENU_H" "$@" 3>&1 1>&2 2>&3) || return 1
+      printf '%s\n' "$out"
+      ;;
+    plain)
+      echo ""
+      echo "=== $title ==="
+      printf '%s\n' "$prompt"
+      echo ""
+      local -a tags=()
+      local i=0 choice
+      while [ $# -ge 2 ]; do
+        i=$((i+1))
+        tags[i]=$1
+        printf '  %2d) %-20s %s\n' "$i" "$1" "$2"
+        shift 2
+      done
+      echo "   0) Cancel / Back"
+      read -r -p "Select [0-${i}]: " choice
+      if is_uint "$choice" && [ "$choice" -ge 1 ] && [ "$choice" -le "$i" ]; then
+        printf '%s\n' "${tags[$choice]}"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+}
+
+ui_checklist() {
+  # Usage: ui_checklist "Title" "Prompt" tag1 desc1 ON|OFF ... -> prints space-sep selected tags
+  local title=$1 prompt=$2
+  shift 2
+  ui_dims
+  local out=""
+  case "$UI_MODE" in
+    whiptail)
+      out=$(whiptail --backtitle "$TUI_TITLE" --title "$title" --checklist "$prompt" "$H" "$W" "$MENU_H" "$@" 3>&1 1>&2 2>&3) || return 1
+      out=${out//\"/}
+      printf '%s\n' "$out"
+      ;;
+    dialog)
+      out=$(dialog --backtitle "$TUI_TITLE" --title "$title" --checklist "$prompt" "$H" "$W" "$MENU_H" "$@" 3>&1 1>&2 2>&3) || return 1
+      out=${out//\"/}
+      printf '%s\n' "$out"
+      ;;
+    plain)
+      echo ""
+      echo "=== $title ==="
+      printf '%s\n' "$prompt"
+      echo ""
+      local -a tags=() states=()
+      local i=0 sel="" tok idx
+      while [ $# -ge 3 ]; do
+        i=$((i+1))
+        tags[i]=$1; states[i]=$3
+        local mark=" "
+        [ "$3" = "ON" ] && mark="x"
+        printf '  %2d) [%s] %-18s %s\n' "$i" "$mark" "$1" "$2"
+        shift 3
+      done
+      echo "Enter numbers separated by spaces to select (or press Enter to keep [x] defaults, 'none' for empty):"
+      read -r -p "Selection: " sel
+      if [ "$sel" = "none" ]; then
+        echo ""
+        return 0
+      elif [ -z "$sel" ]; then
+        for ((idx=1; idx<=i; idx++)); do
+          [ "${states[$idx]}" = "ON" ] && out="${out:+$out }${tags[$idx]}"
+        done
+      else
+        for tok in $sel; do
+          if is_uint "$tok" && [ "$tok" -ge 1 ] && [ "$tok" -le "$i" ]; then
+            out="${out:+$out }${tags[$tok]}"
+          fi
+        done
+      fi
+      printf '%s\n' "$out"
+      ;;
+  esac
+}
+
+# --- Load existing config into session vars ---------------------------------
+load_existing_config() {
+  [ -r "$CONF_PATH" ] || return 0
+  # Parse inside a subshell to avoid polluting our environment
+  eval "$(
+    (
+      # shellcheck disable=SC1090
+      . "$CONF_PATH" 2>/dev/null || true
+      # Map legacy FB_BACKEND if modular vars absent
+      if [ -z "${FB_SENSOR:-}" ] && [ -n "${FB_BACKEND:-}" ]; then
+        case "$FB_BACKEND" in
+          atlas-npu-smi+bmc)     FB_SENSOR="atlas";  FB_CONTROLLER="huananzhi-bmc" ;;
+          nvidia-nvidia-smi+bmc) FB_SENSOR="nvidia"; FB_CONTROLLER="huananzhi-bmc" ;;
+        esac
+      fi
+      printf 'CFG_SENSOR=%q\n'               "${FB_SENSOR:-}"
+      printf 'CFG_CONTROLLER=%q\n'           "${FB_CONTROLLER:-}"
+      printf 'CFG_ATLAS_MODEL=%q\n'          "${FB_ATLAS_MODEL:-310P3}"
+      printf 'CFG_NVIDIA_GPUS=%q\n'          "${FB_NVIDIA_GPUS:-}"
+      printf 'CFG_MULTI_SENSORS=%q\n'        "${FB_MULTI_SENSORS:-nvidia atlas}"
+      printf 'CFG_HWMON_TEMP_CHANS=%q\n'     "${FB_HWMON_TEMP_CHANS:-}"
+      printf 'CFG_HWMON_TEMP_OFFSET=%q\n'    "${FB_HWMON_TEMP_OFFSET:-0}"
+      printf 'CFG_ASROCK_FANS=%q\n'          "${FB_ASROCK_FANS:-}"
+      printf 'CFG_ASROCK_PROTECTED=%q\n'     "${FB_ASROCK_PROTECTED_FANS:-1}"
+      printf 'CFG_ASROCK_MIN_DUTY=%q\n'      "${FB_ASROCK_MIN_DUTY:-20}"
+      printf 'CFG_ASROCK_CUSTOM_MODES=%q\n'  "${FB_ASROCK_CUSTOM_MODES:-}"
+      printf 'CFG_HUANANZHI_GROUP=%q\n'      "${FB_HUANANZHI_GROUP:-0}"
+      printf 'CFG_HWMON_CHANNELS=%q\n'       "${FB_HWMON_CHANNELS:-}"
+      printf 'CFG_HWMON_PROTECTED=%q\n'      "${FB_HWMON_PROTECTED:-}"
+      printf 'CFG_HWMON_ENABLE_MANUAL=%q\n'  "${FB_HWMON_ENABLE_MANUAL:-1}"
+      printf 'CFG_HWMON_ENABLE_AUTO=%q\n'    "${FB_HWMON_ENABLE_AUTO:-auto}"
+      printf 'CFG_HWMON_MIN_PWM=%q\n'        "${FB_HWMON_MIN_PWM:-0}"
+      printf 'CFG_HWMON_MODPROBE=%q\n'       "${FB_HWMON_MODPROBE:-}"
+      printf 'CFG_RAW_MANUAL_CMD=%q\n'       "${FB_RAW_MANUAL_CMD:-}"
+      printf 'CFG_RAW_SET_DUTY=%q\n'         "${FB_RAW_SET_DUTY:-}"
+      printf 'CFG_RAW_AUTO_CMD=%q\n'         "${FB_RAW_AUTO_CMD:-}"
+      printf 'CFG_RAW_DUTY_SCALE=%q\n'       "${FB_RAW_DUTY_SCALE:-100}"
+      printf 'CFG_CURVE=%q\n'                "${FB_CURVE:-55:35 65:55 70:70 :85}"
+      printf 'CFG_HYST=%q\n'                 "${FB_HYST:-3}"
+      printf 'CFG_INTERVAL=%q\n'             "${FB_INTERVAL:-5}"
+      printf 'CFG_FAIL_LIMIT=%q\n'           "${FB_FAIL_LIMIT:-3}"
+      printf 'CFG_FAILDUTY=%q\n'             "${FB_FAILDUTY:-100}"
+      printf 'CFG_FLOOR=%q\n'                "${FB_FLOOR:-0}"
+      printf 'CFG_REASSERT=%q\n'             "${FB_REASSERT:-12}"
+      printf 'CFG_ON_EXIT=%q\n'              "${FB_ON_EXIT:-keep}"
+    )
+  )"
+}
+
+# --- Hardware discovery helpers ---------------------------------------------
+detect_board_info() {
+  BOARD_VENDOR="Unknown"
+  BOARD_NAME="Unknown"
+  [ -r /sys/class/dmi/id/board_vendor ] && BOARD_VENDOR=$(tr -d '\r\n' < /sys/class/dmi/id/board_vendor 2>/dev/null || echo Unknown)
+  [ -r /sys/class/dmi/id/board_name ]   && BOARD_NAME=$(tr -d '\r\n' < /sys/class/dmi/id/board_name 2>/dev/null || echo Unknown)
+
+  HAS_NVIDIA=0; NVIDIA_INFO="not detected"
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local nv
+    nv=$(timeout 8 nvidia-smi --query-gpu=index,name,temperature.gpu --format=csv,noheader 2>/dev/null || true)
+    if [ -n "$nv" ]; then
+      HAS_NVIDIA=1
+      NVIDIA_INFO="$nv"
+    fi
+  fi
+
+  HAS_ATLAS=0; ATLAS_INFO="not detected"
+  if command -v npu-smi >/dev/null 2>&1; then
+    local npu
+    npu=$(timeout 10 npu-smi info 2>/dev/null | grep -E "310|910|Ascend|Atlas" | head -n 8 || true)
+    if [ -n "$npu" ]; then
+      HAS_ATLAS=1
+      ATLAS_INFO="$npu"
+    fi
+  fi
+
+  HAS_IPMI=0; IPMI_INFO="not detected"
+  if command -v ipmitool >/dev/null 2>&1; then
+    local mc
+    mc=$(timeout 6 ipmitool mc info 2>/dev/null | grep -E "Firmware Revision|Manufacturer Name|Device Available" || true)
+    if [ -n "$mc" ]; then
+      HAS_IPMI=1
+      IPMI_INFO="$mc"
+    fi
+  fi
+
+  # Discover Linux hwmon PWM chips (skip GPU own hwmon like amdgpu/nouveau/radeon)
+  HWMON_CHIPS_SUMMARY=""
+  HAS_HWMON_PWM=0
+  local dir name pwms fans
+  for dir in /sys/class/hwmon/hwmon*; do
+    [ -r "$dir/name" ] || continue
+    name=$(tr -d '\r\n' < "$dir/name" 2>/dev/null) || continue
+    case "$name" in
+      amdgpu|radeon|nouveau|nvidia*) continue ;;
+    esac
+    pwms=""
+    local p
+    for p in "$dir"/pwm[0-9] "$dir"/pwm[0-9][0-9]; do
+      [ -e "$p" ] || continue
+      pwms="${pwms:+$pwms }$(basename "$p")"
+    done
+    [ -n "$pwms" ] || continue
+    HAS_HWMON_PWM=1
+    fans=""
+    local f rpm
+    for f in "$dir"/fan*_input; do
+      [ -r "$f" ] || continue
+      rpm=$(cat "$f" 2>/dev/null || echo "?")
+      [ "$rpm" = "0" ] && continue
+      fans="${fans:+$fans }$(basename "$f" _input)=${rpm}RPM"
+    done
+    HWMON_CHIPS_SUMMARY="${HWMON_CHIPS_SUMMARY}  - ${name} ($(basename "$dir")): ${pwms}${fans:+ | active: $fans}"$'\n'
+  done
+
+  # Suggest best sensor & controller if not yet set
+  SUGGEST_SENSOR="nvidia"
+  if [ "$HAS_NVIDIA" = 1 ] && [ "$HAS_ATLAS" = 1 ]; then
+    SUGGEST_SENSOR="multi"
+  elif [ "$HAS_ATLAS" = 1 ]; then
+    SUGGEST_SENSOR="atlas"
+  elif [ "$HAS_NVIDIA" = 1 ]; then
+    SUGGEST_SENSOR="nvidia"
+  fi
+
+  SUGGEST_CONTROLLER="hwmon-pwm"
+  case "${BOARD_VENDOR} ${BOARD_NAME}" in
+    *ROMED8*|*ASRockRack*|*ASRock*)
+      [ "$HAS_IPMI" = 1 ] && SUGGEST_CONTROLLER="asrock-romed8"
+      ;;
+    *HUANANZHI*|*H12D*)
+      [ "$HAS_IPMI" = 1 ] && SUGGEST_CONTROLLER="huananzhi-bmc"
+      ;;
+    *)
+      if [ "$HAS_HWMON_PWM" = 1 ]; then
+        SUGGEST_CONTROLLER="hwmon-pwm"
+      elif [ "$HAS_IPMI" = 1 ]; then
+        SUGGEST_CONTROLLER="ipmi-raw"
+      fi
+      ;;
+  esac
+}
+
+show_hardware_summary() {
+  detect_board_info
+  local svc_state="not installed"
+  if command -v systemctl >/dev/null 2>&1; then
+    if [ -f "$SERVICE_DEST" ]; then
+      svc_state=$(systemctl is-active gpu-fan-bridge 2>/dev/null || echo "inactive")
+      local en
+      en=$(systemctl is-enabled gpu-fan-bridge 2>/dev/null || echo "disabled")
+      svc_state="${svc_state} (${en})"
+    fi
+  fi
+
+  local msg
+  msg="Motherboard:  ${BOARD_VENDOR} — ${BOARD_NAME}
+Config file:  ${CONF_PATH} ($([ -r "$CONF_PATH" ] && echo "exists" || echo "not created yet"))
+Service:      ${svc_state}
+
+NVIDIA GPUs:
+${NVIDIA_INFO}
+
+Huawei Atlas NPUs:
+${ATLAS_INFO}
+
+BMC / IPMI:
+${IPMI_INFO}
+
+Motherboard Linux hwmon PWM controllers:
+${HWMON_CHIPS_SUMMARY:-  (none detected — run 'sudo sensors-detect' or load nct6775 / it87)}
+Recommended:
+  Sensor:     ${SUGGEST_SENSOR}
+  Controller: ${SUGGEST_CONTROLLER}"
+  ui_msg "Detected Hardware & Status" "$msg"
+}
+
+require_root_for_hw() {
+  if [ "$(id -u)" -ne 0 ]; then
+    ui_msg "Root Required" "Writing to IPMI/BMC, /sys/class/hwmon, /etc, or systemd requires root privileges.
+
+Please re-run with:
+  sudo $0"
+    return 1
+  fi
+  return 0
+}
+
+# Read current hottest GPU temp (best effort) to warn before pulsing fans
+check_gpu_cool_before_sweep() {
+  local max_t="" t
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    t=$(timeout 5 nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1 || true)
+    is_uint "$t" && max_t=$t
+  fi
+  if command -v npu-smi >/dev/null 2>&1; then
+    t=$(
+      # shellcheck disable=SC1091
+      . "$ROOT/sensors/atlas.sh"
+      sensor_read_temp 2>/dev/null || true
+    )
+    if is_uint "$t"; then
+      if [ -z "$max_t" ] || [ "$t" -gt "$max_t" ]; then max_t=$t; fi
+    fi
+  fi
+  if is_uint "${max_t:-}" && [ "$max_t" -ge 65 ]; then
+    ui_yesno "HIGH GPU TEMPERATURE WARNING (${max_t} C)" \
+"Your GPU/NPU is currently ${max_t} C!
+
+NEVER run a fan-identification sweep while GPUs are under load.
+Stop AI/compute workloads first and let GPUs cool below 60 C.
+
+Continue anyway? (NOT recommended)" 1 || return 1
+  fi
+  return 0
+}
+
+read_ipmi_fans_retry() {
+  local _ out=""
+  for _ in 1 2 3; do
+    out=$(timeout 8 ipmitool sdr type fan 2>/dev/null || true)
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    sleep 0.3
+  done
+  return 1
+}
+
+# Format before/after comparison of `ipmitool sdr type fan`
+diff_ipmi_fans() {
+  local before=$1 after=$2
+  awk -F'|' '
+    FNR==NR {
+      name=$1; gsub(/^ +| +$/, "", name)
+      val=$3;  gsub(/^ +| +$/, "", val)
+      if (name != "") b[name]=val
+      next
+    }
+    {
+      name=$1; gsub(/^ +| +$/, "", name)
+      val=$3;  gsub(/^ +| +$/, "", val)
+      if (name == "") next
+      bv = (name in b) ? b[name] : "?"
+      bnum = bv; gsub(/[^0-9]/, "", bnum)
+      anum = val; gsub(/[^0-9]/, "", anum)
+      delta = ""
+      if (bnum != "" && anum != "") {
+        d = anum - bnum
+        if (d > 150 || d < -150) delta = sprintf("  <-- CHANGED (%+d RPM)", d)
+      }
+      printf "  %-14s %14s -> %-14s%s\n", name, bv, val, delta
+    }
+  ' <(printf '%s\n' "$before") <(printf '%s\n' "$after")
+}
+
+# --- FAN PINNING WIZARD: ASRock Rack ROMED8-2T ------------------------------
+pin_fans_asrock_romed8() {
+  require_root_for_hw || return 1
+  command -v ipmitool >/dev/null 2>&1 || { ui_msg "Missing Tool" "ipmitool is not installed.\nInstall it first: sudo apt install ipmitool"; return 1; }
+  check_gpu_cool_before_sweep || return 1
+
+  local sdr
+  sdr=$(read_ipmi_fans_retry) || {
+    ui_msg "IPMI Read Failed" "Could not read fan sensors via 'ipmitool sdr type fan'.\nCheck that ipmi_devintf / ipmi_si modules are loaded and IPMI is enabled in BIOS."
+    return 1
+  }
+
+  ui_msg "ASRock Rack ROMED8-2T Fan Pinning" \
+"Current BMC fan headers (ipmitool sdr type fan):
+
+${sdr}
+
+Next you will:
+1. Mark PROTECTED headers (e.g. FAN1 = CPU cooler) so they are NEVER touched.
+2. Optionally pulse each remaining header (FAN2..FAN7) one by one at 85% for 5 s
+   to see which RPM jumps and physically confirm which fans cool your GPU(s).
+3. Pin the right GPU fan header(s) into your config."
+
+  # Step 1: Protected headers
+  local -a prot_args=()
+  local i st
+  for i in 1 2 3 4 5 6 7; do
+    st="OFF"
+    case " ${CFG_ASROCK_PROTECTED} " in *" $i "*) st="ON" ;; esac
+    local rpm_hint
+    rpm_hint=$(awk -F'|' -v pat="FAN${i}" '$1 ~ pat {gsub(/^ +| +$/, "", $3); print $3; exit}' <<<"$sdr")
+    prot_args+=("$i" "FAN${i} (${rpm_hint:-unknown}) — protect from GPU daemon" "$st")
+  done
+  local chosen_prot
+  chosen_prot=$(ui_checklist "Step 1: Protected Headers (DO NOT TOUCH)" \
+    "Select headers connected to CPU cooler or water pump (usually FAN1).\nThe daemon and sweep will REFUSE to touch these headers." \
+    "${prot_args[@]}") || return 0
+  CFG_ASROCK_PROTECTED="$chosen_prot"
+
+  # Step 2: Interactive pulse or manual selection
+  if ui_yesno "Interactive Pulse Test" \
+"Do you want to pulse non-protected fan headers one by one (85% for 5 seconds)
+to identify which physical headers cool your GPU(s)?
+
+Choose 'No' to select GPU fan headers manually without pulsing." 0; then
+    local pinned="" f
+    for f in 1 2 3 4 5 6 7; do
+      case " ${CFG_ASROCK_PROTECTED} " in *" $f "*) continue ;; esac
+      local cur_rpm
+      cur_rpm=$(awk -F'|' -v pat="FAN${f}" '$1 ~ pat {gsub(/^ +| +$/, "", $3); print $3; exit}' <<<"$sdr")
+      if ! ui_yesno "Pulse FAN${f}?" \
+"Header: FAN${f}  (baseline: ${cur_rpm:-unknown})
+
+Pulse ONLY FAN${f} to 85% for 5 seconds while keeping all other headers on Auto?
+Choose 'No' to skip FAN${f}." 0; then
+        continue
+      fi
+
+      local before after mbytes="" dbytes="" j
+      before=$(read_ipmi_fans_retry || true)
+      for ((j=1; j<=16; j++)); do
+        if [ "$j" = "$f" ]; then
+          mbytes="${mbytes} 0x01"
+          dbytes="${dbytes} 0x55"   # 85%
+        else
+          mbytes="${mbytes} 0x00"
+          dbytes="${dbytes} 0x32"
+        fi
+      done
+
+      SWEEP_ACTIVE=1; SWEEP_TYPE="asrock"
+      echo "Pulsing FAN${f} to 85% for 5 seconds..."
+      # shellcheck disable=SC2086
+      timeout 10 ipmitool raw 0x3a 0xd8 $mbytes >/dev/null 2>&1 || true
+      # shellcheck disable=SC2086
+      timeout 10 ipmitool raw 0x3a 0xd6 $dbytes >/dev/null 2>&1 || true
+      sleep 5
+      after=$(read_ipmi_fans_retry || true)
+      # Restore Auto immediately
+      timeout 10 ipmitool raw 0x3a 0xd8 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 >/dev/null 2>&1 || true
+      SWEEP_ACTIVE=0
+
+      local report
+      report=$(diff_ipmi_fans "$before" "$after")
+      local decision
+      decision=$(ui_menu "FAN${f} Pulse Result" \
+"FAN${f} was pulsed to 85% and restored to Auto. RPM changes:
+
+${report}
+
+Does FAN${f} cool your GPU(s)?" \
+        "pin"     "YES — Pin FAN${f} for GPU cooling" \
+        "skip"    "NO — Skip FAN${f} (leave on BMC Auto)" \
+        "protect" "PROTECT — Mark FAN${f} as CPU/pump (never touch)") || decision="skip"
+      case "$decision" in
+        pin)     pinned="${pinned:+$pinned }$f" ;;
+        protect) CFG_ASROCK_PROTECTED="${CFG_ASROCK_PROTECTED:+$CFG_ASROCK_PROTECTED }$f" ;;
+      esac
+    done
+    CFG_ASROCK_FANS="$pinned"
+  else
+    local -a fan_args=()
+    for i in 1 2 3 4 5 6 7; do
+      case " ${CFG_ASROCK_PROTECTED} " in *" $i "*) continue ;; esac
+      st="OFF"
+      case " ${CFG_ASROCK_FANS} " in *" $i "*) st="ON" ;; esac
+      local rpm_hint
+      rpm_hint=$(awk -F'|' -v pat="FAN${i}" '$1 ~ pat {gsub(/^ +| +$/, "", $3); print $3; exit}' <<<"$sdr")
+      fan_args+=("$i" "FAN${i} (${rpm_hint:-unknown})" "$st")
+    done
+    local chosen_fans
+    chosen_fans=$(ui_checklist "Select GPU Fan Headers (ASRock ROMED8-2T)" \
+      "Choose which BMC fan headers cool your GPU(s):" "${fan_args[@]}") || return 0
+    CFG_ASROCK_FANS="$chosen_fans"
+  fi
+
+  CFG_CONTROLLER="asrock-romed8"
+  ui_msg "ASRock ROMED8-2T Pinning Saved" \
+"Pinned GPU fans:   ${CFG_ASROCK_FANS:-NONE}
+Protected headers: ${CFG_ASROCK_PROTECTED:-none}
+Hardware min duty: ${CFG_ASROCK_MIN_DUTY}%
+
+Remember to save the config from the main menu or Guided Setup."
+}
+
+# --- FAN PINNING WIZARD: Standard Motherboard hwmon / PWM -------------------
+read_hwmon_chip_fans() {
+  local dir=$1 f rpm
+  for f in "$dir"/fan*_input; do
+    [ -r "$f" ] || continue
+    rpm=$(cat "$f" 2>/dev/null || echo "?")
+    printf '%s=%s\n' "$(basename "$f" _input)" "$rpm"
+  done
+}
+
+diff_hwmon_fans() {
+  local before=$1 after=$2
+  awk -F'=' '
+    FNR==NR { b[$1]=$2; next }
+    {
+      bv = ($1 in b) ? b[$1] : "?"
+      delta = ""
+      if (bv ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/) {
+        d = $2 - bv
+        if (d > 150 || d < -150) delta = sprintf("  <-- CHANGED (%+d RPM)", d)
+      }
+      printf "  %-8s %6s RPM -> %6s RPM%s\n", $1, bv, $2, delta
+    }
+  ' <(printf '%s\n' "$before") <(printf '%s\n' "$after")
+}
+
+pin_fans_hwmon_pwm() {
+  require_root_for_hw || return 1
+  check_gpu_cool_before_sweep || return 1
+
+  # Enumerate all candidate chip:pwmN channels (handling duplicate chip names with #k)
+  local -a chan_specs=() chan_paths=() chan_dirs=() chan_descs=()
+  local dir name p pwm_name pval pen seen_chips=""
+  for dir in /sys/class/hwmon/hwmon*; do
+    [ -r "$dir/name" ] || continue
+    name=$(tr -d '\r\n' < "$dir/name" 2>/dev/null) || continue
+    case "$name" in
+      amdgpu|radeon|nouveau|nvidia*) continue ;;
+    esac
+    # Count duplicate chip names
+    local count=1
+    local prev
+    for prev in $seen_chips; do
+      [ "$prev" = "$name" ] && count=$((count+1))
+    done
+    seen_chips="${seen_chips:+$seen_chips }$name"
+    local chip_id="$name"
+    [ "$count" -gt 1 ] && chip_id="${name}#${count}"
+
+    for p in "$dir"/pwm[0-9] "$dir"/pwm[0-9][0-9]; do
+      [ -e "$p" ] || continue
+      pwm_name=$(basename "$p")
+      pval=$(cat "$p" 2>/dev/null || echo "?")
+      pen=$(cat "${p}_enable" 2>/dev/null || echo "?")
+      local fan_idx=${pwm_name#pwm}
+      local same_rpm=""
+      [ -r "$dir/fan${fan_idx}_input" ] && same_rpm=" fan${fan_idx}=$(cat "$dir/fan${fan_idx}_input" 2>/dev/null)RPM"
+      chan_specs+=("${chip_id}:${pwm_name}")
+      chan_paths+=("$p")
+      chan_dirs+=("$dir")
+      chan_descs+=("pwm=${pval}/255 en=${pen}${same_rpm}")
+    done
+  done
+
+  if [ "${#chan_specs[@]}" -eq 0 ]; then
+    ui_msg "No Motherboard PWM Controllers Found" \
+"No writable motherboard /sys/class/hwmon/hwmon*/pwm* channels were found!
+
+Common fixes for normal motherboards:
+  1. Run: sudo sensors-detect
+  2. Nuvoton chips (ASUS/MSI/ASRock desktop, e.g. NCT6798D/NCT6775):
+     sudo modprobe nct6775
+     (If 'Device or resource busy', add 'acpi_enforce_resources=lax' to GRUB_CMDLINE_LINUX_DEFAULT)
+  3. ITE chips (Gigabyte, Huananzhi H12D-8D IT8613E):
+     sudo modprobe it87
+     (For IT8613E on H12D-8D: sudo modprobe it87 force_id=0x8620)
+  4. Re-run this wizard after loading the module."
+    return 1
+  fi
+
+  # Step 1: Mark protected channels (CPU cooler / water pump!)
+  local -a prot_args=()
+  local idx st
+  for ((idx=0; idx<${#chan_specs[@]}; idx++)); do
+    st="OFF"
+    case " ${CFG_HWMON_PROTECTED} " in *" ${chan_specs[$idx]} "*) st="ON" ;; esac
+    prot_args+=("${chan_specs[$idx]}" "${chan_descs[$idx]}" "$st")
+  done
+  local chosen_prot
+  chosen_prot=$(ui_checklist "Step 1: Protected PWM Headers (CPU / Water Pump)" \
+    "CRITICAL: Select any header wired to a CPU cooler or water pump.\nProtected headers will NEVER be pulsed or modified by gpu-fan-bridge." \
+    "${prot_args[@]}") || return 0
+  CFG_HWMON_PROTECTED="$chosen_prot"
+
+  # Step 2: Interactive pulse test per PWM channel
+  if ui_yesno "Interactive hwmon PWM Pulse Test" \
+"Pulse each non-protected PWM header one by one (~90% for 5 seconds)
+and watch ALL tachometer RPMs on that chip to find which header cools your GPU(s)?
+
+(Note: on many motherboards pwmN does NOT match fanN — pulsing proves the real mapping!)
+Choose 'No' to pick channels manually without pulsing." 0; then
+    local pinned=""
+    for ((idx=0; idx<${#chan_specs[@]}; idx++)); do
+      local spec="${chan_specs[$idx]}"
+      local path="${chan_paths[$idx]}"
+      local cdir="${chan_dirs[$idx]}"
+      case " ${CFG_HWMON_PROTECTED} " in *" $spec "*) continue ;; esac
+
+      if ! ui_yesno "Pulse ${spec}?" \
+"Channel: ${spec}  (${chan_descs[$idx]})
+Sysfs:   ${path}
+
+Pulse ${spec} to 90% (230/255) for 5 seconds and check which fan RPM jumps?
+Choose 'No' to skip." 0; then
+        continue
+      fi
+
+      local before after orig_pwm orig_en
+      before=$(read_hwmon_chip_fans "$cdir")
+      orig_pwm=$(cat "$path" 2>/dev/null || echo "")
+      orig_en=$(cat "${path}_enable" 2>/dev/null || echo "")
+
+      SWEEP_ACTIVE=1; SWEEP_TYPE="hwmon"
+      SWEEP_HWMON_PATH="$path"
+      SWEEP_HWMON_ORIG_PWM="$orig_pwm"
+      SWEEP_HWMON_ORIG_EN="$orig_en"
+
+      echo "Pulsing ${spec} (${path}) to 230/255 for 5 seconds..."
+      local write_ok=1
+      if [ -w "${path}_enable" ]; then
+        echo "$CFG_HWMON_ENABLE_MANUAL" > "${path}_enable" 2>/dev/null || write_ok=0
+      fi
+      if [ "$write_ok" = 1 ]; then
+        echo "230" > "$path" 2>/dev/null || write_ok=0
+      fi
+
+      if [ "$write_ok" = 0 ]; then
+        SWEEP_ACTIVE=0
+        ui_msg "Write Refused (${spec})" \
+"Kernel refused write to ${path} (unwired header, BIOS-locked, or busy).
+Skipping ${spec}."
+        continue
+      fi
+
+      sleep 5
+      after=$(read_hwmon_chip_fans "$cdir")
+
+      # Restore immediately
+      [ -n "$orig_pwm" ] && echo "$orig_pwm" > "$path" 2>/dev/null || true
+      [ -n "$orig_en" ] && [ -w "${path}_enable" ] && echo "$orig_en" > "${path}_enable" 2>/dev/null || true
+      SWEEP_ACTIVE=0
+
+      local report
+      report=$(diff_hwmon_fans "$before" "$after")
+      local decision
+      decision=$(ui_menu "${spec} Pulse Result" \
+"${spec} was pulsed to 90% (230/255) and restored. Tachometer changes on chip:
+
+${report:-  (no fan*_input tachometers reported on this chip)}
+
+Did ${spec} spin up your GPU cooling fan(s)?" \
+        "pin"     "YES — Pin ${spec} for GPU cooling" \
+        "skip"    "NO — Skip ${spec}" \
+        "protect" "PROTECT — Mark ${spec} as CPU/pump (never touch)") || decision="skip"
+      case "$decision" in
+        pin)     pinned="${pinned:+$pinned }$spec" ;;
+        protect) CFG_HWMON_PROTECTED="${CFG_HWMON_PROTECTED:+$CFG_HWMON_PROTECTED }$spec" ;;
+      esac
+    done
+    CFG_HWMON_CHANNELS="$pinned"
+  else
+    local -a sel_args=()
+    for ((idx=0; idx<${#chan_specs[@]}; idx++)); do
+      case " ${CFG_HWMON_PROTECTED} " in *" ${chan_specs[$idx]} "*) continue ;; esac
+      st="OFF"
+      case " ${CFG_HWMON_CHANNELS} " in *" ${chan_specs[$idx]} "*) st="ON" ;; esac
+      sel_args+=("${chan_specs[$idx]}" "${chan_descs[$idx]}" "$st")
+    done
+    local chosen
+    chosen=$(ui_checklist "Select GPU PWM Channels (hwmon-pwm)" \
+      "Choose which motherboard PWM channels cool your GPU(s):" "${sel_args[@]}") || return 0
+    CFG_HWMON_CHANNELS="$chosen"
+  fi
+
+  CFG_CONTROLLER="hwmon-pwm"
+  case " ${CFG_HWMON_CHANNELS} " in
+    *" nct67"*|*" nct66"*) [ -z "$CFG_HWMON_MODPROBE" ] && CFG_HWMON_MODPROBE="nct6775" ;;
+    *" it8"*)              [ -z "$CFG_HWMON_MODPROBE" ] && CFG_HWMON_MODPROBE="it87" ;;
+  esac
+  ui_msg "Motherboard hwmon PWM Pinning Saved" \
+"Pinned GPU channels: ${CFG_HWMON_CHANNELS:-NONE}
+Protected channels:  ${CFG_HWMON_PROTECTED:-none}
+
+Channels are saved by stable chip name (not volatile hwmonN index) so reboots
+will never shift your GPU fan onto the wrong header."
+}
+
+# --- FAN VERIFY WIZARD: Huananzhi BMC ---------------------------------------
+pin_fans_huananzhi() {
+  require_root_for_hw || return 1
+  command -v ipmitool >/dev/null 2>&1 || { ui_msg "Missing Tool" "ipmitool is not installed."; return 1; }
+  check_gpu_cool_before_sweep || return 1
+
+  local sdr
+  sdr=$(read_ipmi_fans_retry) || sdr="(could not read sdr type fan)"
+
+  if ui_yesno "Verify Huananzhi BMC Fan Control" \
+"Huananzhi H12D-8D BMC drives FAN1-4 together as group 0 via:
+  ipmitool raw 0x0e 0x65 0 <duty>   (auto: raw 0x0e 0x65 1 0)
+
+Current fans:
+${sdr}
+
+Run a safe 10-second verification pulse (75% -> 35% -> Auto) to confirm which fans respond?" 0; then
+    local before mid low
+    before=$(read_ipmi_fans_retry || true)
+    SWEEP_ACTIVE=1; SWEEP_TYPE="huananzhi"
+    echo "Setting Huananzhi BMC group 0 to 75% for 5 seconds..."
+    timeout 10 ipmitool raw 0x0e 0x65 "$CFG_HUANANZHI_GROUP" 75 >/dev/null 2>&1 || true
+    sleep 5
+    mid=$(read_ipmi_fans_retry || true)
+    echo "Setting Huananzhi BMC group 0 to 35% for 5 seconds..."
+    timeout 10 ipmitool raw 0x0e 0x65 "$CFG_HUANANZHI_GROUP" 35 >/dev/null 2>&1 || true
+    sleep 5
+    low=$(read_ipmi_fans_retry || true)
+    timeout 10 ipmitool raw 0x0e 0x65 1 0 >/dev/null 2>&1 || true
+    SWEEP_ACTIVE=0
+
+    local diff_hi diff_lo
+    diff_hi=$(diff_ipmi_fans "$before" "$mid")
+    diff_lo=$(diff_ipmi_fans "$mid" "$low")
+    ui_msg "Huananzhi BMC Pulse Results" \
+"Baseline -> 75%:
+${diff_hi}
+
+75% -> 35%:
+${diff_lo}
+
+Fans have been returned to BMC Auto."
+  fi
+
+  CFG_CONTROLLER="huananzhi-bmc"
+}
+
+# --- FAN PINNING WIZARD: Generic IPMI raw -----------------------------------
+pin_fans_ipmi_raw() {
+  local preset
+  preset=$(ui_menu "Generic IPMI Raw Template" \
+    "Select a starting template (ALWAYS verify raw bytes on your exact board — see docs/finding-your-board.md):" \
+    "custom"     "Enter custom ipmitool raw command" \
+    "supermicro" "Supermicro X10/X11/H12 (raw 0x30 0x70 0x66 0x01 <zone> {HEX})" \
+    "dell"       "Dell PowerEdge iDRAC (raw 0x30 0x30 0x02 0xff {HEX})") || return 0
+
+  case "$preset" in
+    supermicro)
+      local zone
+      zone=$(ui_input "Supermicro Zone" "Enter zone byte (0x00 = CPU/System, 0x01 = Peripheral/GPU):" "0x01") || return 0
+      CFG_RAW_MANUAL_CMD="raw 0x30 0x45 0x01 0x01"
+      CFG_RAW_SET_DUTY="raw 0x30 0x70 0x66 0x01 ${zone} {HEX}"
+      CFG_RAW_AUTO_CMD="raw 0x30 0x45 0x01 0x02"
+      CFG_RAW_DUTY_SCALE="100"
+      ;;
+    dell)
+      CFG_RAW_MANUAL_CMD="raw 0x30 0x30 0x01 0x00"
+      CFG_RAW_SET_DUTY="raw 0x30 0x30 0x02 0xff {HEX}"
+      CFG_RAW_AUTO_CMD="raw 0x30 0x30 0x01 0x01"
+      CFG_RAW_DUTY_SCALE="100"
+      ;;
+    custom)
+      CFG_RAW_MANUAL_CMD=$(ui_input "Manual Mode Command (optional)" \
+        "Optional ipmitool raw command to switch to manual mode (leave blank if not needed):" "$CFG_RAW_MANUAL_CMD") || return 0
+      CFG_RAW_SET_DUTY=$(ui_input "Set Duty Command (required)" \
+        "Template after 'ipmitool'. Use {DEC} for decimal or {HEX} for 0xNN hex (e.g. raw 0x0e 0x65 0 {DEC}):" "$CFG_RAW_SET_DUTY") || return 0
+      CFG_RAW_AUTO_CMD=$(ui_input "Restore Auto Command (optional)" \
+        "Optional ipmitool raw command to return fans to automatic mode:" "$CFG_RAW_AUTO_CMD") || return 0
+      CFG_RAW_DUTY_SCALE=$(ui_input "Duty Scale" \
+        "Maximum value at 100% duty (100 for percent 0..100, or 255 for 0..255):" "$CFG_RAW_DUTY_SCALE") || return 0
+      ;;
+  esac
+
+  CFG_CONTROLLER="ipmi-raw"
+
+  if [ -n "$CFG_RAW_SET_DUTY" ] && [ "$(id -u)" -eq 0 ] && command -v ipmitool >/dev/null 2>&1; then
+    if ui_yesno "Test Custom IPMI Raw Command?" \
+"Command: ipmitool ${CFG_RAW_SET_DUTY}
+Manual:  ${CFG_RAW_MANUAL_CMD:-none}
+Auto:    ${CFG_RAW_AUTO_CMD:-none}
+
+Run a 5-second pulse at 70% and show 'ipmitool sdr type fan' before/after?" 1; then
+      check_gpu_cool_before_sweep || return 1
+      local before after
+      before=$(read_ipmi_fans_retry || true)
+      SWEEP_ACTIVE=1; SWEEP_TYPE="ipmi_raw"
+      (
+        FB_RAW_MANUAL_CMD="$CFG_RAW_MANUAL_CMD"
+        FB_RAW_SET_DUTY="$CFG_RAW_SET_DUTY"
+        FB_RAW_AUTO_CMD="$CFG_RAW_AUTO_CMD"
+        FB_RAW_DUTY_SCALE="$CFG_RAW_DUTY_SCALE"
+        DRY=0
+        # shellcheck disable=SC1091
+        . "$ROOT/controllers/ipmi-raw.sh"
+        controller_set_duty 70
+      ) || true
+      sleep 5
+      after=$(read_ipmi_fans_retry || true)
+      if [ -n "$CFG_RAW_AUTO_CMD" ]; then
+        # shellcheck disable=SC2086
+        timeout 10 ipmitool $CFG_RAW_AUTO_CMD >/dev/null 2>&1 || true
+      fi
+      SWEEP_ACTIVE=0
+      ui_msg "IPMI Raw Pulse Result" "$(diff_ipmi_fans "$before" "$after")"
+    fi
+  fi
+}
+
+run_fan_pinning_wizard() {
+  detect_board_info
+  local ctrl
+  ctrl=$(ui_menu "Select Fan Controller to Pin" \
+    "Board: ${BOARD_VENDOR} ${BOARD_NAME}\nRecommended controller: ${SUGGEST_CONTROLLER}\n\nChoose your motherboard's fan controller:" \
+    "asrock-romed8" "ASRock Rack ROMED8-2T (AST2500 BMC, per-header FAN1..7)" \
+    "hwmon-pwm"     "Normal Motherboard PWM (Linux hwmon: nct6775, it87, etc.)" \
+    "huananzhi-bmc" "Huananzhi H12D-8D BMC (FAN1-4 group via 0x0e 0x65)" \
+    "ipmi-raw"      "Generic IPMI Raw BMC (Supermicro, Dell, custom)") || return 0
+
+  case "$ctrl" in
+    asrock-romed8) pin_fans_asrock_romed8 ;;
+    hwmon-pwm)     pin_fans_hwmon_pwm ;;
+    huananzhi-bmc) pin_fans_huananzhi ;;
+    ipmi-raw)      pin_fans_ipmi_raw ;;
+  esac
+}
+
+# --- Sensor & Curve TUI Configurators ---------------------------------------
+configure_sensor_tui() {
+  detect_board_info
+  local s
+  s=$(ui_menu "Select GPU/NPU Temperature Sensor" \
+    "Detected: NVIDIA=${HAS_NVIDIA}, Atlas=${HAS_ATLAS} (recommended: ${SUGGEST_SENSOR})" \
+    "nvidia" "NVIDIA GPUs via nvidia-smi (passive or active cards)" \
+    "atlas"  "Huawei Atlas / Ascend NPUs via npu-smi (e.g. 300I Duo / 310P3)" \
+    "multi"  "Combined Multi-Sensor (NVIDIA + Atlas + optional CPU hwmon)") || return 0
+  CFG_SENSOR="$s"
+
+  case "$s" in
+    atlas)
+      CFG_ATLAS_MODEL=$(ui_input "Huawei Atlas Model String" \
+        "Model string to match in 'npu-smi info' (default 310P3 for Atlas 300I Duo):" "$CFG_ATLAS_MODEL") || return 0
+      ;;
+    nvidia)
+      CFG_NVIDIA_GPUS=$(ui_input "NVIDIA GPU Filter (optional)" \
+        "Leave EMPTY to monitor ALL NVIDIA GPUs (recommended), or enter comma-separated indices/UUIDs (e.g. 0,1):" "$CFG_NVIDIA_GPUS") || return 0
+      ;;
+    multi)
+      CFG_MULTI_SENSORS=$(ui_input "Multi-Sensor Sources" \
+        "Space-separated sensors to combine (max temperature wins): nvidia, atlas, hwmon" "$CFG_MULTI_SENSORS") || return 0
+      case " $CFG_MULTI_SENSORS " in
+        *" atlas "*)
+          CFG_ATLAS_MODEL=$(ui_input "Huawei Atlas Model String" "Model string in 'npu-smi info':" "$CFG_ATLAS_MODEL") || true
+          ;;
+      esac
+      case " $CFG_MULTI_SENSORS " in
+        *" hwmon "*)
+          CFG_HWMON_TEMP_CHANS=$(ui_input "CPU/Board hwmon Temp Sensors" \
+            "Space-separated chip:tempN (e.g. k10temp:temp1 or coretemp:temp1):" "$CFG_HWMON_TEMP_CHANS") || true
+          CFG_HWMON_TEMP_OFFSET=$(ui_input "hwmon Temp Offset (C)" \
+            "Optional integer offset added to CPU temp (e.g. -10 so CPU 70C maps like GPU 60C):" "$CFG_HWMON_TEMP_OFFSET") || true
+          ;;
+      esac
+      ;;
+  esac
+}
+
+configure_curve_tui() {
+  local preset
+  preset=$(ui_menu "Fan Curve & Control Parameters" \
+    "Current curve: ${CFG_CURVE}  (hyst=${CFG_HYST}C, floor=${CFG_FLOOR}%, failduty=${CFG_FAILDUTY}%)" \
+    "atlas"      "Huawei Atlas 300I Duo passive (55:35 65:55 70:70 :85, hyst 3)" \
+    "nvidia"     "NVIDIA passive / CMP 170HX (44:20 52:35 60:50 68:70 :100, hyst 4)" \
+    "romed8"     "ASRock ROMED8-2T server chassis (45:25 55:45 65:65 72:85 :100, hyst 3)" \
+    "quiet"      "Quiet workstation (50:25 60:40 70:60 78:85 :100, hyst 4)" \
+    "custom"     "Enter custom curve string (edge:duty ... :max)" \
+    "tuning"     "Edit hyst, interval, floor, fail-safe, and exit mode") || return 0
+
+  case "$preset" in
+    atlas)  CFG_CURVE="55:35 65:55 70:70 :85";           CFG_HYST="3" ;;
+    nvidia) CFG_CURVE="44:20 52:35 60:50 68:70 :100";    CFG_HYST="4" ;;
+    romed8) CFG_CURVE="45:25 55:45 65:65 72:85 :100";    CFG_HYST="3" ;;
+    quiet)  CFG_CURVE="50:25 60:40 70:60 78:85 :100";    CFG_HYST="4" ;;
+    custom)
+      local new_curve
+      new_curve=$(ui_input "Custom Fan Curve" \
+        "Format: ascending 'tempC:duty%' steps, ending with ':maxDuty%' catch-all.\nExample: 50:30 60:50 70:75 :100" "$CFG_CURVE") || return 0
+      # Validate using the real curve parser!
+      local err
+      if ! err=$( ( CURVE="$new_curve"; . "$ROOT/lib/curve.sh"; parse_curve ) 2>&1 ); then
+        ui_msg "Invalid Curve" "Curve '${new_curve}' failed validation:\n\n${err}\n\nPrevious curve kept."
+        return 0
+      fi
+      CFG_CURVE="$new_curve"
+      ;;
+    tuning)
+      CFG_HYST=$(ui_input "Hysteresis (C)" "Degrees below a step before stepping DOWN (prevents fan hunting):" "$CFG_HYST") || return 0
+      CFG_INTERVAL=$(ui_input "Poll Interval (seconds)" "Seconds between temperature checks:" "$CFG_INTERVAL") || return 0
+      CFG_FLOOR=$(ui_input "Minimum Duty Floor (%)" "Never go below this duty (0 = curve decides; e.g. 20 for ROMED8-2T):" "$CFG_FLOOR") || return 0
+      CFG_FAIL_LIMIT=$(ui_input "Fail-Safe Limit (ticks)" "Consecutive bad reads before fail-safe duty:" "$CFG_FAIL_LIMIT") || return 0
+      CFG_FAILDUTY=$(ui_input "Fail-Safe Duty (%)" "Fan duty when temperature cannot be read (recommended 100):" "$CFG_FAILDUTY") || return 0
+      CFG_ON_EXIT=$(ui_menu "On Daemon Stop/Exit (FB_ON_EXIT)" \
+        "What should happen when the service is stopped?" \
+        "keep"     "Keep last written duty (safe across quick restarts; default)" \
+        "auto"     "Restore fans to BMC/BIOS automatic control on clean stop" \
+        "failsafe" "Set fans to fail-safe duty (${CFG_FAILDUTY}%) on stop") || true
+      ;;
+  esac
+}
+
+# --- Config file generation -------------------------------------------------
+generate_config_text() {
+  cat <<EOF
+# gpu-fan-bridge configuration — generated by gpu-fan-bridge-setup
+# Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
+#
+# NO WARRANTY: Fan control is a thermal safety system. Test with --check and
+# --dry before enabling the service, and verify fan RPMs under load.
+
+# --- Modular sensor & fan controller ----------------------------------------
+FB_SENSOR="${CFG_SENSOR}"
+FB_CONTROLLER="${CFG_CONTROLLER}"
+
+# --- Control loop settings --------------------------------------------------
+FB_INTERVAL=${CFG_INTERVAL}
+FB_CURVE="${CFG_CURVE}"
+FB_HYST=${CFG_HYST}
+FB_FAIL_LIMIT=${CFG_FAIL_LIMIT}
+FB_FAILDUTY=${CFG_FAILDUTY}
+FB_FLOOR=${CFG_FLOOR}
+FB_REASSERT=${CFG_REASSERT}
+FB_ON_EXIT="${CFG_ON_EXIT}"
+FB_STATE=/run/gpu-fan-bridge.state
+EOF
+
+  echo ""
+  echo "# --- Sensor settings ------------------------------------------------------"
+  case "$CFG_SENSOR" in
+    atlas)
+      echo "FB_ATLAS_MODEL=\"${CFG_ATLAS_MODEL}\""
+      ;;
+    nvidia)
+      [ -n "$CFG_NVIDIA_GPUS" ] && echo "FB_NVIDIA_GPUS=\"${CFG_NVIDIA_GPUS}\"" || echo "# FB_NVIDIA_GPUS=\"\"  # empty = all NVIDIA GPUs"
+      ;;
+    multi)
+      echo "FB_MULTI_SENSORS=\"${CFG_MULTI_SENSORS}\""
+      echo "FB_ATLAS_MODEL=\"${CFG_ATLAS_MODEL}\""
+      [ -n "$CFG_NVIDIA_GPUS" ] && echo "FB_NVIDIA_GPUS=\"${CFG_NVIDIA_GPUS}\""
+      [ -n "$CFG_HWMON_TEMP_CHANS" ] && echo "FB_HWMON_TEMP_CHANS=\"${CFG_HWMON_TEMP_CHANS}\""
+      [ -n "$CFG_HWMON_TEMP_OFFSET" ] && echo "FB_HWMON_TEMP_OFFSET=${CFG_HWMON_TEMP_OFFSET}"
+      ;;
+  esac
+
+  echo ""
+  echo "# --- Fan controller settings ----------------------------------------------"
+  case "$CFG_CONTROLLER" in
+    asrock-romed8)
+      echo "FB_ASROCK_FANS=\"${CFG_ASROCK_FANS}\""
+      echo "FB_ASROCK_PROTECTED_FANS=\"${CFG_ASROCK_PROTECTED}\""
+      echo "FB_ASROCK_MIN_DUTY=${CFG_ASROCK_MIN_DUTY}"
+      [ -n "$CFG_ASROCK_CUSTOM_MODES" ] && echo "FB_ASROCK_CUSTOM_MODES=\"${CFG_ASROCK_CUSTOM_MODES}\""
+      ;;
+    huananzhi-bmc)
+      echo "FB_HUANANZHI_GROUP=${CFG_HUANANZHI_GROUP}"
+      ;;
+    hwmon-pwm)
+      echo "FB_HWMON_CHANNELS=\"${CFG_HWMON_CHANNELS}\""
+      echo "FB_HWMON_PROTECTED=\"${CFG_HWMON_PROTECTED}\""
+      echo "FB_HWMON_ENABLE_MANUAL=${CFG_HWMON_ENABLE_MANUAL}"
+      echo "FB_HWMON_ENABLE_AUTO=\"${CFG_HWMON_ENABLE_AUTO}\""
+      echo "FB_HWMON_MIN_PWM=${CFG_HWMON_MIN_PWM}"
+      [ -n "$CFG_HWMON_MODPROBE" ] && echo "FB_HWMON_MODPROBE=\"${CFG_HWMON_MODPROBE}\""
+      ;;
+    ipmi-raw)
+      [ -n "$CFG_RAW_MANUAL_CMD" ] && echo "FB_RAW_MANUAL_CMD=\"${CFG_RAW_MANUAL_CMD}\""
+      echo "FB_RAW_SET_DUTY=\"${CFG_RAW_SET_DUTY}\""
+      [ -n "$CFG_RAW_AUTO_CMD" ] && echo "FB_RAW_AUTO_CMD=\"${CFG_RAW_AUTO_CMD}\""
+      echo "FB_RAW_DUTY_SCALE=${CFG_RAW_DUTY_SCALE}"
+      ;;
+  esac
+}
+
+save_config_tui() {
+  if [ -z "$CFG_SENSOR" ] || [ -z "$CFG_CONTROLLER" ]; then
+    ui_msg "Incomplete Configuration" "Please choose both a Sensor (${CFG_SENSOR:-UNSET}) and a Fan Controller (${CFG_CONTROLLER:-UNSET}) before saving."
+    return 1
+  fi
+  local preview
+  preview=$(generate_config_text)
+  if ! ui_yesno "Preview & Write ${CONF_PATH}" \
+"${preview}
+
+Write this configuration to ${CONF_PATH}?" 0; then
+    return 1
+  fi
+
+  local parent
+  parent=$(dirname "$CONF_PATH")
+  if [ ! -w "$parent" ] && [ "$(id -u)" -ne 0 ]; then
+    require_root_for_hw || return 1
+  fi
+  mkdir -p "$parent" || { ui_msg "Error" "Cannot create directory $parent"; return 1; }
+  if [ -f "$CONF_PATH" ]; then
+    local bak
+    bak="${CONF_PATH}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp "$CONF_PATH" "$bak" && log "backed up existing config to $bak"
+  fi
+  printf '%s\n' "$preview" > "$CONF_PATH"
+  chmod 644 "$CONF_PATH"
+  ui_msg "Config Saved" "Wrote configuration to:\n  ${CONF_PATH}\n\nNext: run 'Test & Pre-flight Check' before enabling the systemd service."
+  return 0
+}
+
+# --- Test & Pre-flight menu -------------------------------------------------
+test_preflight_menu() {
+  local action
+  while true; do
+    action=$(ui_menu "Test & Pre-flight (${CONF_PATH})" \
+      "Always verify with --check and --dry BEFORE enabling the systemd service." \
+      "check"   "Run --check (read-only temp + curve + controller validation)" \
+      "status"  "Run --status (live temp, state duty, and current fan RPMs)" \
+      "dry"     "Run --dry for 15 seconds (logs commands, writes nothing)" \
+      "live"    "Run LIVE in foreground (Ctrl-C to stop)" \
+      "restore" "Restore managed fans to BMC/BIOS Auto (--restore-auto)" \
+      "back"    "Back to main menu") || return 0
+
+    case "$action" in
+      back) return 0 ;;
+      check)
+        local out rc=0
+        out=$("$ROOT/bin/gpu-fan-bridge" --check "$CONF_PATH" 2>&1) || rc=$?
+        ui_msg "--check Result (rc=${rc})" "$out"
+        ;;
+      status)
+        local out rc=0
+        out=$("$ROOT/bin/gpu-fan-bridge" --status "$CONF_PATH" 2>&1) || rc=$?
+        ui_msg "--status Result (rc=${rc})" "$out"
+        ;;
+      dry)
+        echo ""
+        echo "=== Running dry-run for 15 seconds (touches NO fans) ==="
+        timeout 15 "$ROOT/bin/gpu-fan-bridge" --dry "$CONF_PATH" || true
+        echo ""
+        read -r -p "Press Enter to return to TUI... " _
+        ;;
+      live)
+        require_root_for_hw || continue
+        echo ""
+        echo "=== Running LIVE in foreground — press Ctrl-C to stop ==="
+        "$ROOT/bin/gpu-fan-bridge" "$CONF_PATH" || true
+        echo ""
+        read -r -p "Press Enter to return to TUI... " _
+        ;;
+      restore)
+        require_root_for_hw || continue
+        local out rc=0
+        out=$("$ROOT/bin/gpu-fan-bridge" --restore-auto "$CONF_PATH" 2>&1) || rc=$?
+        ui_msg "--restore-auto Result (rc=${rc})" "$out"
+        ;;
+    esac
+  done
+}
+
+# --- Systemd Installer & Service Manager ------------------------------------
+install_service_tui() {
+  require_root_for_hw || return 1
+  local action
+  while true; do
+    local svc_info="not installed"
+    if command -v systemctl >/dev/null 2>&1 && [ -f "$SERVICE_DEST" ]; then
+      svc_info="$(systemctl is-active gpu-fan-bridge 2>/dev/null || echo inactive) / $(systemctl is-enabled gpu-fan-bridge 2>/dev/null || echo disabled)"
+    fi
+    action=$(ui_menu "Install & Manage Systemd Service" \
+      "Install dir: ${INSTALL_DIR}\nService:     ${SERVICE_DEST} (${svc_info})\nConfig:      ${CONF_PATH}" \
+      "install"   "Install / Update files + enable & start systemd service" \
+      "files"     "Install / Update scripts ONLY (do not start service yet)" \
+      "status"    "Show systemd status & recent journal logs" \
+      "restart"   "Restart gpu-fan-bridge.service" \
+      "stop"      "Stop service & restore fans to Auto" \
+      "uninstall" "Uninstall service & installed files" \
+      "back"      "Back to main menu") || return 0
+
+    case "$action" in
+      back) return 0 ;;
+      files|install)
+        if [ "$action" = "install" ] && [ ! -r "$CONF_PATH" ]; then
+          ui_msg "Missing Config" "Config ${CONF_PATH} does not exist yet.\nCreate and save a config first."
+          continue
+        fi
+        # Copy tree unless we are already running from INSTALL_DIR
+        mkdir -p "$INSTALL_DIR"
+        local src_real dst_real
+        src_real=$(cd -P "$ROOT" && pwd -P)
+        dst_real=$(cd -P "$INSTALL_DIR" && pwd -P)
+        if [ "$src_real" != "$dst_real" ]; then
+          cp -r "$ROOT/bin" "$ROOT/lib" "$ROOT/sensors" "$ROOT/controllers" "$ROOT/backends" "$ROOT/examples" "$ROOT/packaging" "$INSTALL_DIR/"
+        fi
+        chmod +x "$INSTALL_DIR/bin/gpu-fan-bridge" "$INSTALL_DIR/bin/gpu-fan-bridge-setup"
+        mkdir -p "$(dirname "$BIN_LINK")"
+        ln -sf "$INSTALL_DIR/bin/gpu-fan-bridge"       "$BIN_LINK"
+        ln -sf "$INSTALL_DIR/bin/gpu-fan-bridge-setup" "$SETUP_LINK"
+
+        if [ "$action" = "files" ]; then
+          ui_msg "Installed Files" \
+"Installed to: ${INSTALL_DIR}
+Symlinks:
+  ${BIN_LINK}
+  ${SETUP_LINK}
+
+Service was not installed/started."
+          continue
+        fi
+
+        # Pre-flight check BEFORE starting service!
+        local chk_out chk_rc=0
+        chk_out=$("$BIN_LINK" --check "$CONF_PATH" 2>&1) || chk_rc=$?
+        if [ "$chk_rc" -ne 0 ]; then
+          if ! ui_yesno "Pre-flight --check FAILED!" \
+"gpu-fan-bridge --check returned rc=${chk_rc}:
+
+${chk_out}
+
+Enabling a failing config will immediately trigger fail-safe (100% fans).
+Install and start service anyway?" 1; then
+            continue
+          fi
+        fi
+
+        if ! command -v systemctl >/dev/null 2>&1; then
+          ui_msg "No systemd" "Installed binaries to ${BIN_LINK}, but 'systemctl' was not found on this host."
+          continue
+        fi
+
+        # Write service unit pointing at CONF_PATH
+        sed "s|/etc/gpu-fan-bridge.conf|${CONF_PATH}|g" "$INSTALL_DIR/packaging/gpu-fan-bridge.service" > "$SERVICE_DEST"
+        chmod 644 "$SERVICE_DEST"
+        systemctl daemon-reload
+        systemctl enable --now gpu-fan-bridge
+        sleep 1
+        local st_out
+        st_out=$(systemctl status gpu-fan-bridge --no-pager -n 12 2>&1 || true)
+        ui_msg "Service Installed & Started" "$st_out"
+        ;;
+
+      status)
+        if ! command -v systemctl >/dev/null 2>&1; then
+          ui_msg "No systemd" "systemctl not available."
+          continue
+        fi
+        local out
+        out=$(systemctl status gpu-fan-bridge --no-pager -n 15 2>&1 || true)
+        ui_msg "Systemd Service Status" "$out"
+        ;;
+
+      restart)
+        systemctl restart gpu-fan-bridge 2>&1 || true
+        sleep 1
+        ui_msg "Service Restarted" "$(systemctl status gpu-fan-bridge --no-pager -n 10 2>&1 || true)"
+        ;;
+
+      stop)
+        systemctl stop gpu-fan-bridge 2>/dev/null || true
+        local ra_out="skipped (no config)"
+        if [ -r "$CONF_PATH" ]; then
+          ra_out=$("$ROOT/bin/gpu-fan-bridge" --restore-auto "$CONF_PATH" 2>&1 || true)
+        fi
+        ui_msg "Service Stopped" "Stopped gpu-fan-bridge.service.\nRestore auto: ${ra_out}"
+        ;;
+
+      uninstall)
+        if ! ui_yesno "Confirm Uninstall" \
+"This will:
+  1. Stop and disable gpu-fan-bridge.service
+  2. Attempt to restore managed fans to automatic control
+  3. Remove ${SERVICE_DEST}, ${BIN_LINK}, ${SETUP_LINK}, and ${INSTALL_DIR}
+
+(Your config file ${CONF_PATH} will be kept unless you delete it manually.)
+
+Proceed with uninstall?" 1; then
+          continue
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+          systemctl disable --now gpu-fan-bridge 2>/dev/null || true
+          rm -f "$SERVICE_DEST"
+          systemctl daemon-reload 2>/dev/null || true
+        fi
+        if [ -r "$CONF_PATH" ]; then
+          "$ROOT/bin/gpu-fan-bridge" --restore-auto "$CONF_PATH" >/dev/null 2>&1 || true
+        fi
+        rm -f "$BIN_LINK" "$SETUP_LINK"
+        local src_real dst_real
+        src_real=$(cd -P "$ROOT" && pwd -P)
+        dst_real=$(cd -P "$INSTALL_DIR" 2>/dev/null && pwd -P || echo "$INSTALL_DIR")
+        [ "$src_real" != "$dst_real" ] && rm -rf "$INSTALL_DIR"
+        ui_msg "Uninstalled" "gpu-fan-bridge has been uninstalled.\nConfig kept at: ${CONF_PATH}"
+        ;;
+    esac
+  done
+}
+
+# --- Guided End-to-End Setup Wizard -----------------------------------------
+run_guided_wizard() {
+  show_hardware_summary
+  configure_sensor_tui || return 0
+  run_fan_pinning_wizard || return 0
+  configure_curve_tui || return 0
+  save_config_tui || return 0
+  if ui_yesno "Run Pre-flight Check Now?" "Run 'gpu-fan-bridge --check ${CONF_PATH}' now?" 0; then
+    local out rc=0
+    out=$("$ROOT/bin/gpu-fan-bridge" --check "$CONF_PATH" 2>&1) || rc=$?
+    ui_msg "--check Result (rc=${rc})" "$out"
+  fi
+  if ui_yesno "Install Systemd Service Now?" "Proceed to install & enable gpu-fan-bridge as a systemd service?" 0; then
+    install_service_tui
+  fi
+}
+
+# --- Main -------------------------------------------------------------------
+load_existing_config
+
+if ! ui_yesno "NO WARRANTY & THERMAL SAFETY WARNING" \
+"gpu-fan-bridge ${FB_VERSION} — PROVIDED \"AS IS\" WITHOUT WARRANTY OF ANY KIND.
+
+FAN CONTROL IS A SAFETY-CRITICAL SYSTEM:
+  - Misconfigured headers can slow or stop a CPU cooler or water pump.
+  - Wrong BMC/IPMI raw bytes can hit unrelated motherboard registers.
+  - This daemon does NOT throttle GPU power or clocks.
+  - Always verify fan RPMs under load and keep hardware thermal shutdown active.
+
+By continuing you accept full responsibility for testing and verifying your
+hardware configuration. Continue?" 0; then
+  exit 0
+fi
+
+while true; do
+  summary="Sensor: ${CFG_SENSOR:-unset}  |  Controller: ${CFG_CONTROLLER:-unset}  |  Config: ${CONF_PATH}"
+  choice=$(ui_menu "Main Menu" "$summary" \
+    "wizard"  "1. Guided Setup Wizard (Detect -> Pin Fans -> Curve -> Save -> Install)" \
+    "pin"     "2. Identify & Pin GPU Fans (Interactive Pulse Mapper)" \
+    "sensor"  "3. Configure GPU/NPU Temperature Sensor" \
+    "curve"   "4. Configure Fan Curve, Hysteresis & Fail-Safe" \
+    "save"    "5. Preview & Save Config (${CONF_PATH})" \
+    "test"    "6. Test, Pre-flight Check & Restore Auto" \
+    "install" "7. Install / Manage Systemd Service" \
+    "hw"      "8. Show Detected Hardware & Current Status" \
+    "quit"    "Exit") || break
+
+  case "$choice" in
+    wizard)  run_guided_wizard ;;
+    pin)     run_fan_pinning_wizard ;;
+    sensor)  configure_sensor_tui ;;
+    curve)   configure_curve_tui ;;
+    save)    save_config_tui ;;
+    test)    test_preflight_menu ;;
+    install) install_service_tui ;;
+    hw)      show_hardware_summary ;;
+    quit)    break ;;
+  esac
+done
+
+exit 0

@@ -1,51 +1,79 @@
 #!/usr/bin/env bash
 # Backend: NVIDIA GPUs via nvidia-smi -> motherboard BMC fans via ipmitool.
 #
-# Use this when the GPUs are passive (no fans of their own) and their heat is
-# removed by chassis fans run by a BMC. For GPUs that have their own fans, see
-# docs/roadmap.md (that backend is not written yet).
-#
-# STATUS: PORTED, NOT RE-TESTED. The temperature read below is the line that
-# ran on real hardware in the older gpu-fan-control script (a multi-GPU mining
-# board, 2026-10/11). It has NOT been run since being moved into this repo:
-# the machine it ran on no longer has NVIDIA cards. Dry-run it first
-# (FB_DRY=1) and confirm the temperature it prints before you let it write.
-#
-# Requirements: nvidia-smi on PATH, ipmitool on PATH, root (for the raw write).
+# Legacy combined backend kept for backwards compatibility with existing configs.
+# New setups can also use FB_SENSOR="nvidia" + FB_CONTROLLER=...
 #
 # Settings:
 #   FB_NVIDIA_SMI    nvidia-smi command                 (default "timeout 10 nvidia-smi")
+#   FB_NVIDIA_GPUS   optional -i filter                 (default empty = all GPUs)
 #   FB_IPMI          ipmitool command                   (default "timeout 10 ipmitool")
 #   FB_RAW_SET_DUTY  printf-format raw command; %s=duty (default Huananzhi group 0)
+#   FB_RAW_AUTO_CMD  optional raw command for auto mode (default Huananzhi auto)
 
 FB_NVIDIA_SMI=${FB_NVIDIA_SMI:-timeout 10 nvidia-smi}
+FB_NVIDIA_GPUS=${FB_NVIDIA_GPUS:-}
 FB_IPMI=${FB_IPMI:-timeout 10 ipmitool}
 FB_RAW_SET_DUTY=${FB_RAW_SET_DUTY:-raw 0x0e 0x65 0 %s}
+FB_RAW_AUTO_CMD=${FB_RAW_AUTO_CMD:-raw 0x0e 0x65 1 0}
 
 backend_name() { echo "nvidia-nvidia-smi + ipmitool"; }
 
-backend_read_temp() {   # echoes the hottest GPU temp (C); rc 0 | 1
+backend_read_temp() {   # echoes the hottest GPU temp (C); rc 0 | 2 partial | 1 fail
   if [ -n "${FB_TEST_TEMP:-}" ]; then
     is_uint "$FB_TEST_TEMP" || return 1
     echo "$FB_TEST_TEMP"; return 0
   fi
-  # This is the older script's line, unchanged apart from the command variable
-  # and a timeout: it follows the HOTTEST card (an earlier revision read only
-  # -i 0 and so ignored every other GPU in the box).
-  local T
-  T=$($FB_NVIDIA_SMI --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
-  is_uint "$T" || return 1
-  echo "$T"
+
+  local out rc=0 line val max="" ok=0 bad=0
+
+  if [ -n "${FB_NVIDIA_GPUS:-}" ]; then
+    # shellcheck disable=SC2086
+    out=$($FB_NVIDIA_SMI -i "$FB_NVIDIA_GPUS" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null) || rc=$?
+  else
+    # shellcheck disable=SC2086
+    out=$($FB_NVIDIA_SMI --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null) || rc=$?
+  fi
+
+  while IFS= read -r line; do
+    val=${line//$'\r'/}
+    val=${val#"${val%%[![:space:]]*}"}
+    val=${val%"${val##*[![:space:]]}"}
+    [ -z "$val" ] && continue
+    if is_uint "$val"; then
+      ok=$((ok+1))
+      if [ -z "$max" ] || [ "$val" -gt "$max" ]; then max=$val; fi
+    else
+      bad=$((bad+1))
+    fi
+  done <<<"$out"
+
+  [ "$ok" -ge 1 ] || return 1
+  echo "$max"
+  if [ "$bad" -ge 1 ] || [ "$rc" -ne 0 ]; then
+    return 2
+  fi
+  return 0
 }
 
 backend_set_duty() {
-  if [ "$DRY" = 1 ]; then log "[DRY] $FB_IPMI $(printf "$FB_RAW_SET_DUTY" "$1")"; return 0; fi
+  local cmd
+  # shellcheck disable=SC2059
+  cmd=$(printf "$FB_RAW_SET_DUTY" "$1")
+  if [ "$DRY" = 1 ]; then log "[DRY] $FB_IPMI $cmd"; return 0; fi
   # shellcheck disable=SC2086
-  $FB_IPMI $(printf "$FB_RAW_SET_DUTY" "$1") >/dev/null 2>&1
+  $FB_IPMI $cmd >/dev/null 2>&1
+}
+
+backend_restore_auto() {
+  [ -n "${FB_RAW_AUTO_CMD:-}" ] || return 1
+  if [ "$DRY" = 1 ]; then log "[DRY] $FB_IPMI $FB_RAW_AUTO_CMD"; return 0; fi
+  # shellcheck disable=SC2086
+  $FB_IPMI $FB_RAW_AUTO_CMD >/dev/null 2>&1
 }
 
 backend_check() {
-  command -v ${FB_NVIDIA_SMI##* } >/dev/null 2>&1 || { warn "backend '$(backend_name)': '${FB_NVIDIA_SMI##* }' not found"; return 1; }
-  command -v ${FB_IPMI##* } >/dev/null 2>&1 || { warn "backend '$(backend_name)': '${FB_IPMI##* }' not found"; return 1; }
+  check_cmd_available "$FB_NVIDIA_SMI" "backend '$(backend_name)'" || return 1
+  check_cmd_available "$FB_IPMI"       "backend '$(backend_name)'" || return 1
   return 0
 }

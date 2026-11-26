@@ -1,49 +1,79 @@
 #!/usr/bin/env bash
 # gpu-fan-bridge — the fan curve: parsing and lookup.
 #
-# Shared by the control loop (lib/control.sh) and by `gpu-fan-bridge --check`,
-# so that what --check says it would do is computed by the same code that does
-# it. Requires: CURVE set, and the helpers warn() / is_uint() defined by the
-# caller.
+# Shared by the control loop (lib/control.sh), `gpu-fan-bridge --check`, and
+# the interactive TUI setup wizard so every component agrees on curve decisions.
+# Requires: CURVE set, and helpers warn() / is_uint() defined by the caller.
 #
 # A curve is a list of "upper-edge:duty" steps, ascending, e.g.
 #     55:35 65:55 70:70 :85
 # Read it as: up to 55 C -> 35%, up to 65 C -> 55%, up to 70 C -> 70%, and
 # anything hotter -> 85%. A step written ":duty" has no upper edge and catches
-# everything above the last edge.
+# everything above the last edge; it must appear last if present.
 
-# The curve is "upper edge of the band : duty", ascending. The last row may be
-# ":duty" as the catch-all. Default = the curve tuned for passive dual-die
-# accelerator cards; replace it in your config for other hardware.
 CURVE=${FB_CURVE:-"55:35 65:55 70:70 :85"}
 
 parse_curve() {   # sets EDGE[] and DUTY[] (1-indexed) and N; rc 1 on a bad curve
-                   # CALLER MUST CHECK THE RETURN CODE: on failure EDGE/DUTY/N are
-                   # unusable and every lookup below would return an empty duty.
-  EDGE=(); DUTY=(); local i=0 k part prev=0
+                  # CALLER MUST CHECK THE RETURN CODE: on failure EDGE/DUTY/N are
+                  # unusable and every lookup below would return an empty duty.
+  EDGE=(); DUTY=(); local i=0 k part prev_edge=0 prev_duty=-1 saw_catchall=0
   for part in $CURVE; do
+    case "$part" in
+      *:*:*)
+        warn "bad curve entry '$part': too many ':' separators"
+        return 1
+        ;;
+      *:*) ;;
+      *)
+        warn "bad curve entry '$part': expected 'temp:duty' or ':duty'"
+        return 1
+        ;;
+    esac
+    if [ "$saw_catchall" = 1 ]; then
+      warn "catch-all ':duty' must be the last entry in curve: $CURVE"
+      return 1
+    fi
     i=$((i+1))
-    EDGE[$i]=${part%%:*}; DUTY[$i]=${part##*:}
-    is_uint "${DUTY[$i]}" || { warn "bad curve entry '$part': duty is not a number"; return 1; }
-    # A catch-all row is written ":duty": its edge is the EMPTY string.
+    EDGE[i]=${part%%:*}
+    DUTY[i]=${part#*:}
+    if ! is_uint "${DUTY[$i]}" || [ "${DUTY[$i]}" -gt 100 ]; then
+      warn "bad curve entry '$part': duty must be an integer 0..100"
+      return 1
+    fi
     case "${EDGE[$i]}" in
-      "") ;;                                     # catch-all band
-      *)  is_uint "${EDGE[$i]}" || { warn "bad curve entry '$part': edge is not a number or ':'"; return 1; };;
+      "")
+        saw_catchall=1
+        ;;
+      *)
+        if ! is_uint "${EDGE[$i]}"; then
+          warn "bad curve entry '$part': edge is not a number or ':'"
+          return 1
+        fi
+        ;;
     esac
   done
   N=$i
   [ "$N" -ge 1 ] || { warn "curve is empty"; return 1; }
-  for ((k=1;k<=N;k++)); do                      # edges must ascend
-    [ -z "${EDGE[$k]}" ] && continue             # the catch-all has no edge
-    [ "${EDGE[$k]}" -gt "$prev" ] || { warn "curve edges must ascend: $CURVE"; return 1; }
-    prev=${EDGE[$k]}
+  for ((k=1; k<=N; k++)); do
+    if [ -n "${EDGE[$k]}" ]; then
+      if [ "${EDGE[$k]}" -le "$prev_edge" ]; then
+        warn "curve edges must ascend: $CURVE"
+        return 1
+      fi
+      prev_edge=${EDGE[$k]}
+    fi
+    if [ "${DUTY[$k]}" -le "$prev_duty" ]; then
+      warn "curve duties must ascend: $CURVE"
+      return 1
+    fi
+    prev_duty=${DUTY[$k]}
   done
   return 0
 }
 
 curve_target() {   # duty for a fresh/rising evaluation at temperature $1
   local k
-  for ((k=1;k<=N;k++)); do
+  for ((k=1; k<=N; k++)); do
     [ -z "${EDGE[$k]}" ] && { echo "${DUTY[$k]}"; return; }     # catch-all
     [ "$1" -le "${EDGE[$k]}" ] && { echo "${DUTY[$k]}"; return; }
   done
@@ -52,7 +82,7 @@ curve_target() {   # duty for a fresh/rising evaluation at temperature $1
 
 band_of() {        # index of the band a duty value sits in, or 0 if off-curve
   local k
-  for ((k=1;k<=N;k++)); do [ "${DUTY[$k]}" = "$1" ] && { echo "$k"; return; }; done
+  for ((k=1; k<=N; k++)); do [ "${DUTY[$k]}" = "$1" ] && { echo "$k"; return; }; done
   echo 0
 }
 

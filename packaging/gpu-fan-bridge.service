@@ -1,13 +1,15 @@
 [Unit]
-Description=GPU temperature -> fan duty (gpu-fan-bridge)
-# Start late: the GPU driver and the BMC interface must be up before the first
-# temperature read, or the daemon goes to its fail-safe duty on boot.
+Description=GPU/NPU temperature -> fan duty daemon (gpu-fan-bridge)
+# Start late: the GPU driver, hwmon modules, and BMC interface must be up
+# before the first temperature read, or the daemon enters fail-safe on boot.
 After=multi-user.target network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 ExecStart=/usr/local/sbin/gpu-fan-bridge /etc/gpu-fan-bridge.conf
+# Optional: force 100% fail-safe duty if the daemon ever stops or gets killed:
+# ExecStopPost=-/usr/local/sbin/gpu-fan-bridge --failsafe /etc/gpu-fan-bridge.conf
 # A stopped daemon means fans left at their last duty. Always come back.
 Restart=always
 RestartSec=5
@@ -16,10 +18,10 @@ RestartSec=5
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
-# Hardening: the daemon only needs to run two commands and write one state file.
+# Hardening: only state file in /run and optional /sys hwmon PWM writes needed.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/run
+ReadWritePaths=/run -/sys/class/hwmon -/sys/devices
 ProtectHome=yes
 PrivateTmp=yes
 

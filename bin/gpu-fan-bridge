@@ -1,61 +1,106 @@
 #!/usr/bin/env bash
 # gpu-fan-bridge — entry point.
 #
-#   gpu-fan-bridge [config-file]          run the daemon (default /etc/gpu-fan-bridge.conf)
-#   gpu-fan-bridge --check  [config-file] validate config + backend, print one reading, exit
-#   gpu-fan-bridge --dry    [config-file] run with FB_DRY=1 (log writes, touch nothing)
-#   gpu-fan-bridge --once   [config-file] evaluate exactly once, then exit
-#   gpu-fan-bridge --list                 list available backends
+#   gpu-fan-bridge [config-file]                run the daemon (default /etc/gpu-fan-bridge.conf)
+#   gpu-fan-bridge --check        [config-file] validate config + hardware, print one reading, exit
+#   gpu-fan-bridge --dry          [config-file] run with FB_DRY=1 (log writes, touch nothing)
+#   gpu-fan-bridge --once         [config-file] evaluate exactly once, then exit
+#   gpu-fan-bridge --status       [config-file] print live temp, state duty, and fan RPMs
+#   gpu-fan-bridge --restore-auto [config-file] return managed fans to BMC/BIOS automatic mode
+#   gpu-fan-bridge --setup                      launch the interactive TUI setup & fan-pinning wizard
+#   gpu-fan-bridge --list                       list available sensors, controllers, and legacy backends
+#   gpu-fan-bridge --help                       show this usage
 #
-# This script only loads a config and a backend and hands over to
-# lib/control.sh. All control decisions are made there.
+# This script loads a config and either a modular (FB_SENSOR + FB_CONTROLLER)
+# pair or a legacy/inline FB_BACKEND, then hands over to lib/control.sh.
 set -u
 
 die() { echo "gpu-fan-bridge: $*" >&2; exit 2; }
 
-# Resolve our own location THROUGH symlinks: the script is normally reached by
-# a link from /usr/local/sbin, and lib/ + backends/ live next to the real
-# file. BASH_SOURCE alone is the link's path, which would point at the wrong
-# directory. `cd -P` is what makes the physical path win.
-SELF_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-# If this file is itself a symlink, read it.
-while [ -L "$SELF_DIR/$(basename "${BASH_SOURCE[0]}")" ]; do
-  link="$SELF_DIR/$(basename "${BASH_SOURCE[0]}")"
-  target=$(readlink "$link")
-  case $target in
-    /*) SELF_DIR=$(cd -P "$(dirname "$target")" && pwd -P);;
-    *)  SELF_DIR=$(cd -P "$SELF_DIR/$(dirname "$target")" && pwd -P);;
+# Resolve our own physical path THROUGH any chain of symlinks (even renamed
+# symlinks): the script is normally linked from /usr/local/sbin, while lib/,
+# sensors/, controllers/, and backends/ live next to the real file.
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  SELF_DIR=$(cd -P "$(dirname "$SELF")" && pwd -P)
+  target=$(readlink "$SELF")
+  case "$target" in
+    /*) SELF="$target" ;;
+    *)  SELF="$SELF_DIR/$target" ;;
   esac
 done
-ROOT=$(cd "$SELF_DIR/.." && pwd -P)
-[ -d "$ROOT/backends" ] && [ -d "$ROOT/lib" ] || die "cannot find lib/ and backends/ next to this script (looked in $ROOT); install the whole tree, see README.md 'Install'"
+SELF_DIR=$(cd -P "$(dirname "$SELF")" && pwd -P)
+ROOT=$(cd -P "$SELF_DIR/.." && pwd -P)
+[ -d "$ROOT/lib" ] || die "cannot find lib/ next to this script (looked in $ROOT); install the whole tree, see README.md"
 
+# shellcheck disable=SC1091
+. "$ROOT/lib/common.sh"
 
-if [ "${1:-}" = "--list" ]; then
-  echo "available backends ($ROOT/backends):"
-  for f in "$ROOT"/backends/*.sh; do
+usage() {
+  cat <<EOF
+gpu-fan-bridge ${FB_VERSION} — drive chassis/motherboard fans from GPU/NPU temperature
+
+Usage:
+  gpu-fan-bridge [config-file]                Run the daemon (default /etc/gpu-fan-bridge.conf)
+  gpu-fan-bridge --check        [config-file] Validate config, read temp, show curve target
+  gpu-fan-bridge --dry          [config-file] Run in dry mode (log writes, touch no fans)
+  gpu-fan-bridge --once         [config-file] Evaluate one tick and exit
+  gpu-fan-bridge --status       [config-file] Show current temp, last written duty, and fan RPMs
+  gpu-fan-bridge --failsafe     [config-file] Immediately set managed fans to fail-safe duty (e.g. 100%)
+  gpu-fan-bridge --restore-auto [config-file] Return managed fans to BMC/BIOS automatic mode
+  gpu-fan-bridge --setup                      Launch the interactive TUI setup & fan-pinning wizard
+  gpu-fan-bridge --list                       List available sensors, controllers, and backends
+  gpu-fan-bridge --version                    Show version
+  gpu-fan-bridge --help                       Show this help
+
+NO WARRANTY: Fan control is a thermal safety system. Use at your own risk.
+EOF
+}
+
+list_plugins() {
+  local dir=$1 prefix=$2 f name desc
+  [ -d "$dir" ] || return 0
+  for f in "$dir"/*.sh; do
     [ -e "$f" ] || continue
-    b=$(basename "$f")
-    desc=$(sed -n '2s/^# Backend: //p' "$f")
-    printf '  %-34s %s\n' "$b" "$desc"
+    name=$(basename "$f" .sh)
+    desc=$(sed -n "2s/^# ${prefix}: //p" "$f")
+    printf '  %-28s %s\n' "$name" "$desc"
   done
-  exit 0
-fi
+}
 
 MODE=run
 case "${1:-}" in
-  --check) MODE=check; shift;;
-  --dry)   MODE=dry;   shift;;
-  --once)  MODE=once;  shift;;
+  -h|--help)         usage; exit 0 ;;
+  -V|--version)      echo "gpu-fan-bridge ${FB_VERSION}"; exit 0 ;;
+  --setup|--tui)
+    shift
+    exec "$SELF_DIR/gpu-fan-bridge-setup" "$@"
+    ;;
+  --list)
+    echo "Modular sensors (set FB_SENSOR= in config):"
+    list_plugins "$ROOT/sensors" "Sensor"
+    echo ""
+    echo "Modular fan controllers (set FB_CONTROLLER= in config):"
+    list_plugins "$ROOT/controllers" "Controller"
+    echo ""
+    echo "Legacy combined backends (set FB_BACKEND= in config):"
+    list_plugins "$ROOT/backends" "Backend"
+    exit 0
+    ;;
+  --check)        MODE=check;        shift ;;
+  --dry)          MODE=dry;          shift ;;
+  --once)         MODE=once;         shift ;;
+  --status)       MODE=status;       shift ;;
+  --failsafe)     MODE=failsafe;     shift ;;
+  --restore-auto) MODE=restore_auto; shift ;;
+  -*)             die "unknown option: $1 (try --help)" ;;
 esac
 
 CONF=${1:-${FB_CONF:-/etc/gpu-fan-bridge.conf}}
-[ -r "$CONF" ] || die "config not found: $CONF (see examples/ for a starting point)"
+[ -r "$CONF" ] || die "config not found: $CONF (run 'gpu-fan-bridge --setup' or see examples/)"
 
-# Remember what the ENVIRONMENT set, so it can win over the config file
-# (lib/control.sh restores these after the config has been sourced).
-# ${!n+x} is bash indirect expansion: "is the variable NAMED by n set?"
-for _v in INTERVAL HYST FAIL_LIMIT FAILDUTY FLOOR DRY STATE REASSERT ONCE CURVE; do
+# Remember what the ENVIRONMENT set, so env beats config file.
+for _v in INTERVAL HYST FAIL_LIMIT FAILDUTY FLOOR DRY STATE REASSERT ONCE CURVE ON_EXIT SENSOR CONTROLLER; do
   _n="FB_$_v"
   if [ -n "${!_n+x}" ]; then
     printf -v "_SAVED_$_v" '%s' "${!_n}"
@@ -64,66 +109,170 @@ for _v in INTERVAL HYST FAIL_LIMIT FAILDUTY FLOOR DRY STATE REASSERT ONCE CURVE;
   fi
 done
 
-# --- config: a plain shell file, sourced. It must set FB_BACKEND. -----------
-# Config is allowed to set any FB_* setting and to define backend_* functions
-# itself (an "inline backend") instead of naming a file in backends/.
+# CLI flags beat both environment and config file.
+case "$MODE" in
+  dry)
+    _SAVED_DRY=1
+    # Avoid clobbering a live service's state file when dry-running from CLI
+    # unless the caller explicitly passed FB_STATE in the environment.
+    if [ -z "${_SAVED_STATE+x}" ]; then
+      _SAVED_STATE=/dev/null
+    fi
+    ;;
+  once)
+    _SAVED_ONCE=1
+    ;;
+esac
+
+# --- config: a plain shell file, sourced -----------------------------------
 # shellcheck disable=SC1090
 . "$CONF"
-: "${FB_BACKEND:?config must set FB_BACKEND (a name in backends/, without the .sh)}"
 
-# --- backend --------------------------------------------------------------
-# A config may define backend_read_temp / backend_set_duty inline. Otherwise
-# load the named file from backends/. Either way both functions must exist.
-if ! declare -F backend_read_temp >/dev/null 2>&1 || ! declare -F backend_set_duty >/dev/null 2>&1; then
-  BK="$ROOT/backends/$FB_BACKEND.sh"
-  [ -r "$BK" ] || die "backend not found: $BK (run --list)"
-  # shellcheck disable=SC1090
-  . "$BK"
-fi
-declare -F backend_read_temp >/dev/null 2>&1 || die "backend '$FB_BACKEND' does not define backend_read_temp"
-declare -F backend_set_duty  >/dev/null 2>&1 || die "backend '$FB_BACKEND' does not define backend_set_duty"
-declare -F backend_check     >/dev/null 2>&1 || backend_check() { :; }
+# Restore CLI/env overrides right now so --check / --status / --restore-auto
+# and the backend itself see the exact same effective settings as control.sh.
+for _v in INTERVAL HYST FAIL_LIMIT FAILDUTY FLOOR DRY STATE REASSERT ONCE CURVE ON_EXIT SENSOR CONTROLLER; do
+  _s="_SAVED_$_v"
+  if [ -n "${!_s+x}" ]; then
+    printf -v "FB_$_v" '%s' "${!_s}"
+  fi
+done
 
-# --- shared helpers the backends use (control.sh defines its own on purpose;
-#     define them here too so --check works before the loop is loaded) ------
-is_uint() { case $1 in ''|*[!0-9]*) return 1;; *) return 0;; esac; }
+# Shared logging helpers for backends/sensors/controllers
 TAG=${FB_TAG:-gpu-fan-bridge}
 log()  { logger -t "$TAG" -p daemon.info "$*" 2>/dev/null || true; echo "$TAG: $*"; }
 warn() { logger -t "$TAG" -p daemon.err  "$*" 2>/dev/null || true; echo "$TAG: $*" >&2; }
 DRY=${FB_DRY:-0}
+export FB_ROOT="$ROOT"
 
-# Require the backend's tools only when a real read will happen. With
-# FB_TEST_TEMP set the temperature is simulated, so the sensor tool is not
-# needed; this is what lets the loop be tested on any machine.
-if [ -z "${FB_TEST_TEMP:-}" ]; then
-  backend_check || die "backend '$(backend_name)' is missing tools (set FB_TEST_TEMP=<C> to test the loop without them)"
+# --- load backend (inline, modular FB_SENSOR+FB_CONTROLLER, or legacy) -----
+if declare -F backend_read_temp >/dev/null 2>&1 && declare -F backend_set_duty >/dev/null 2>&1; then
+  declare -F backend_name  >/dev/null 2>&1 || backend_name()  { echo "${FB_BACKEND:-inline}"; }
+  declare -F backend_check >/dev/null 2>&1 || backend_check() { :; }
+elif [ -n "${FB_SENSOR:-}" ] || [ -n "${FB_CONTROLLER:-}" ] || [ "${FB_BACKEND:-}" = "modular" ]; then
+  : "${FB_SENSOR:?modular config must set FB_SENSOR (run --list)}"
+  : "${FB_CONTROLLER:?modular config must set FB_CONTROLLER (run --list)}"
+  SENSOR_FILE="$ROOT/sensors/${FB_SENSOR}.sh"
+  CTRL_FILE="$ROOT/controllers/${FB_CONTROLLER}.sh"
+  [ -r "$SENSOR_FILE" ] || die "sensor not found: $SENSOR_FILE (run --list)"
+  [ -r "$CTRL_FILE" ]   || die "controller not found: $CTRL_FILE (run --list)"
+  # shellcheck disable=SC1090
+  . "$SENSOR_FILE"
+  # shellcheck disable=SC1090
+  . "$CTRL_FILE"
+  declare -F sensor_read_temp     >/dev/null 2>&1 || die "sensor '$FB_SENSOR' does not define sensor_read_temp"
+  declare -F controller_set_duty  >/dev/null 2>&1 || die "controller '$FB_CONTROLLER' does not define controller_set_duty"
+  declare -F sensor_name          >/dev/null 2>&1 || sensor_name() { echo "$FB_SENSOR"; }
+  declare -F controller_name      >/dev/null 2>&1 || controller_name() { echo "$FB_CONTROLLER"; }
+  declare -F sensor_check         >/dev/null 2>&1 || sensor_check() { :; }
+  declare -F controller_check     >/dev/null 2>&1 || controller_check() { :; }
+
+  backend_name()      { echo "$(sensor_name) + $(controller_name)"; }
+  backend_read_temp() { sensor_read_temp; }
+  backend_set_duty()  { controller_set_duty "$1"; }
+  backend_check()     { sensor_check && controller_check; }
+  if declare -F controller_restore_auto >/dev/null 2>&1; then
+    backend_restore_auto() { controller_restore_auto; }
+  fi
+  if declare -F controller_read_rpms >/dev/null 2>&1; then
+    backend_read_rpms() { controller_read_rpms; }
+  fi
+  if declare -F controller_summary >/dev/null 2>&1; then
+    backend_controller_summary() { controller_summary; }
+  fi
+else
+  : "${FB_BACKEND:?config must set FB_SENSOR + FB_CONTROLLER, or FB_BACKEND (run --list)}"
+  BK="$ROOT/backends/${FB_BACKEND}.sh"
+  [ -r "$BK" ] || die "backend not found: $BK (run --list)"
+  # shellcheck disable=SC1090
+  . "$BK"
+  declare -F backend_read_temp >/dev/null 2>&1 || die "backend '$FB_BACKEND' does not define backend_read_temp"
+  declare -F backend_set_duty  >/dev/null 2>&1 || die "backend '$FB_BACKEND' does not define backend_set_duty"
+  declare -F backend_name      >/dev/null 2>&1 || backend_name() { echo "$FB_BACKEND"; }
+  declare -F backend_check     >/dev/null 2>&1 || backend_check() { :; }
+fi
+
+# Require tools only when real hardware access will happen.
+if [ -z "${FB_TEST_TEMP:-}" ] && [ "$MODE" != "restore_auto" ] && [ "$MODE" != "failsafe" ]; then
+  backend_check || die "backend '$(backend_name)' pre-flight check failed (set FB_TEST_TEMP=<C> to test the loop without hardware)"
 fi
 
 case "$MODE" in
+  failsafe)
+    if declare -F controller_check >/dev/null 2>&1; then
+      controller_check || die "controller check failed"
+    fi
+    fs_duty=${FB_FAILDUTY:-100}
+    is_pct "$fs_duty" || die "invalid FB_FAILDUTY='$fs_duty'"
+    if backend_set_duty "$fs_duty"; then
+      echo "OK  set fail-safe duty ${fs_duty}% ($(backend_name))"
+      exit 0
+    else
+      die "failed to write fail-safe duty ${fs_duty}%"
+    fi
+    ;;
+
+  restore_auto)
+    if declare -F controller_check >/dev/null 2>&1; then
+      controller_check || die "controller check failed"
+    fi
+    if ! declare -F backend_restore_auto >/dev/null 2>&1; then
+      die "backend '$(backend_name)' does not support --restore-auto"
+    fi
+    if backend_restore_auto; then
+      echo "OK  restored automatic fan control ($(backend_name))"
+      exit 0
+    else
+      die "failed to restore automatic fan control"
+    fi
+    ;;
+
+  status)
+    st_file=${FB_STATE:-/run/gpu-fan-bridge.state}
+    st_duty="unknown"
+    [ -r "$st_file" ] && read -r st_duty < "$st_file" 2>/dev/null
+    T=""; rc=0
+    T=$(backend_read_temp) || rc=$?
+    echo "backend:    $(backend_name)"
+    echo "config:     $CONF"
+    if [ "$rc" -le 2 ] && is_uint "$T"; then
+      pnote=""; [ "$rc" = 2 ] && pnote=" (WARNING: partial read)"
+      echo "max temp:   ${T} C${pnote}"
+    else
+      echo "max temp:   READ FAILED (rc=$rc)"
+    fi
+    echo "last duty:  ${st_duty}% (state file: $st_file)"
+    if declare -F backend_controller_summary >/dev/null 2>&1; then
+      echo "target:     $(backend_controller_summary)"
+    fi
+    if declare -F backend_read_rpms >/dev/null 2>&1; then
+      echo "fans:"
+      backend_read_rpms | sed 's/^/  /'
+    fi
+    exit 0
+    ;;
+
   check)
     T=""; rc=0
     T=$(backend_read_temp) || rc=$?
     case $rc in
-      0) ;;
-      2) echo "OK  backend=$(backend_name)  max temperature = ${T} C  (WARNING: a device is partially blind)";;
-      *) echo "FAIL backend=$(backend_name)  could not read a temperature (rc=$rc)"; exit 1;;
+      0) echo "OK  backend=$(backend_name)  max temperature = ${T} C" ;;
+      2) echo "OK  backend=$(backend_name)  max temperature = ${T} C  (WARNING: a device is partially blind)" ;;
+      *) echo "FAIL backend=$(backend_name)  could not read a temperature (rc=$rc)"; exit 1 ;;
     esac
-    [ "$rc" = 0 ] && echo "OK  backend=$(backend_name)  max temperature = ${T} C"
-    # Use the loop's own curve functions for the "would set" line, so this can
-    # never disagree with what the daemon would really do.
+    if declare -F backend_controller_summary >/dev/null 2>&1; then
+      echo "    controller: $(backend_controller_summary)"
+    fi
     (
       # shellcheck disable=SC1091
       . "$ROOT/lib/curve.sh"
       parse_curve || exit 1
-      echo "    curve='${FB_CURVE:-55:35 65:55 70:70 :85}' hyst=${FB_HYST:-3} fail-limit=${FB_FAIL_LIMIT:-3} fail-duty=${FB_FAILDUTY:-100} floor=${FB_FLOOR:-0}"
+      echo "    curve='${CURVE}' hyst=${FB_HYST:-3} fail-limit=${FB_FAIL_LIMIT:-3} fail-duty=${FB_FAILDUTY:-100} floor=${FB_FLOOR:-0}"
       d=$(curve_target "$T")
       [ "$d" -lt "${FB_FLOOR:-0}" ] && d=${FB_FLOOR:-0}
       echo "    at ${T} C the curve gives duty ${d}% (nothing was written)"
     )
     exit $?
     ;;
-  dry)  FB_DRY=1;;
-  once) FB_ONCE=1;;
 esac
 
 FB_LIB_DIR="$ROOT/lib"
