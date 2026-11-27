@@ -73,3 +73,30 @@ check_cmd_available() {
   fi
   return 0
 }
+
+# Validate all numeric and enum control settings before running or in --check.
+# Expects warn() to be defined by caller.
+validate_control_settings() {
+  local interval=${FB_INTERVAL:-5}
+  local hyst=${FB_HYST:-3}
+  local fail_limit=${FB_FAIL_LIMIT:-3}
+  local failduty=${FB_FAILDUTY:-100}
+  local floor=${FB_FLOOR:-0}
+  local reassert=${FB_REASSERT:-12}
+  local on_exit=${FB_ON_EXIT:-keep}
+
+  is_udec "$interval" || { warn "invalid FB_INTERVAL='$interval'"; return 1; }
+  is_uint "$hyst"     || { warn "invalid FB_HYST='$hyst'"; return 1; }
+  if ! is_uint "$fail_limit" || [ "$fail_limit" -lt 1 ]; then
+    warn "invalid FB_FAIL_LIMIT='$fail_limit' (must be >= 1)"
+    return 1
+  fi
+  is_pct  "$failduty" || { warn "invalid FB_FAILDUTY='$failduty' (must be 0..100)"; return 1; }
+  is_pct  "$floor"    || { warn "invalid FB_FLOOR='$floor' (must be 0..100)"; return 1; }
+  is_uint "$reassert" || { warn "invalid FB_REASSERT='$reassert'"; return 1; }
+  case "$on_exit" in
+    keep|auto|failsafe) ;;
+    *) warn "invalid FB_ON_EXIT='$on_exit' (must be keep, auto, or failsafe)"; return 1 ;;
+  esac
+  return 0
+}

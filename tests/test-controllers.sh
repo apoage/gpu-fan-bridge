@@ -306,6 +306,91 @@ else
   bad "multi sensor combine" "71 C clean" "rc=$rc, out=$out"
 fi
 
+# --- 12. Regression #1: legacy backends must NOT send Huananzhi auto bytes
+#         when FB_RAW_SET_DUTY is customized for another vendor's BMC --------
+: > "$TMP/ipmi.log"
+cat > "$TMP/legacy-dell.conf" <<EOF
+FB_BACKEND="nvidia-nvidia-smi+bmc"
+FB_NVIDIA_SMI="$TMP/bin/mock-nvidia-smi"
+FB_IPMI="$TMP/bin/mock-ipmitool"
+FB_RAW_SET_DUTY="raw 0x30 0x30 0x02 0xff %s"
+EOF
+out=$("$BIN" --restore-auto "$TMP/legacy-dell.conf" 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && [ ! -s "$TMP/ipmi.log" ]; then
+  ok "legacy backend: custom FB_RAW_SET_DUTY refuses --restore-auto instead of sending Huananzhi bytes"
+else
+  bad "legacy backend custom restore-auto" "rc!=0, empty ipmi.log" "rc=$rc, log=$(cat "$TMP/ipmi.log"), out=$out"
+fi
+
+# --- 13. Regression #8: ASRock empty FB_ASROCK_PROTECTED_FANS="" allows FAN1 -
+: > "$TMP/ipmi.log"
+cat > "$TMP/asrock-unprot.conf" <<EOF
+FB_SENSOR="nvidia"
+FB_CONTROLLER="asrock-romed8"
+FB_NVIDIA_SMI="$TMP/bin/mock-nvidia-smi"
+FB_IPMI="$TMP/bin/mock-ipmitool"
+FB_ASROCK_FANS="1 4"
+FB_ASROCK_PROTECTED_FANS=""
+FB_CURVE="50:50 :100"
+FB_STATE="$TMP/asrock-unprot.state"
+EOF
+printf '40\n' > "$TMP/nvidia.out"
+out=$("$BIN" --once "$TMP/asrock-unprot.conf" 2>&1); rc=$?
+line1=$(sed -n '1p' "$TMP/ipmi.log")
+want_u="raw 0x3a 0xd8 0x01 0x00 0x00 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+if [ "$rc" = 0 ] && [ "$line1" = "$want_u" ]; then
+  ok "asrock-romed8: explicit FB_ASROCK_PROTECTED_FANS=\"\" allows driving FAN1"
+else
+  bad "asrock-romed8 unprotect FAN1" "rc=0 | $want_u" "rc=$rc | $line1 | out=$out"
+fi
+
+# --- 14. Regression #4: missing hwmon channel must NOT block fail-safe 100%
+#         on remaining healthy channels --------------------------------------
+echo "50" > "$TMP/sysfs/hwmon5/pwm4"; echo "5" > "$TMP/sysfs/hwmon5/pwm4_enable"
+cat > "$TMP/hwmon-partial.conf" <<EOF
+FB_SENSOR="nvidia"
+FB_CONTROLLER="hwmon-pwm"
+FB_NVIDIA_SMI="$TMP/bin/mock-nvidia-smi"
+FB_HWMON_SYSFS="$TMP/sysfs"
+FB_HWMON_CHANNELS="missingchip:pwm9 nct6798:pwm4"
+FB_HWMON_PROTECTED="nct6798:pwm2"
+EOF
+"$BIN" --failsafe "$TMP/hwmon-partial.conf" >/dev/null 2>&1 || true
+p4=$(cat "$TMP/sysfs/hwmon5/pwm4"); e4=$(cat "$TMP/sysfs/hwmon5/pwm4_enable")
+if [ "$p4" = "255" ] && [ "$e4" = "1" ]; then
+  ok "hwmon-pwm: one missing channel does NOT block fail-safe 100% write to healthy nct6798:pwm4"
+else
+  bad "hwmon-pwm partial channel failsafe" "p4=255 e4=1" "p4=$p4 e4=$e4"
+fi
+
+# --- 15. Regression #9: --check and --status work read-only (no write perm,
+#         no modprobe side-effect) -------------------------------------------
+cat > "$TMP/bin/modprobe" <<EOF
+#!/usr/bin/env bash
+echo "CALLED" >> "$TMP/modprobe.log"
+exit 0
+EOF
+chmod +x "$TMP/bin/modprobe"
+chmod 444 "$TMP/sysfs/hwmon5/pwm4" "$TMP/sysfs/hwmon5/pwm4_enable"
+cat > "$TMP/hwmon-ro.conf" <<EOF
+FB_SENSOR="nvidia"
+FB_CONTROLLER="hwmon-pwm"
+FB_NVIDIA_SMI="$TMP/bin/mock-nvidia-smi"
+FB_HWMON_SYSFS="$TMP/sysfs"
+FB_HWMON_CHANNELS="nct6798:pwm4"
+FB_HWMON_PROTECTED="nct6798:pwm2"
+FB_HWMON_MODPROBE="nct6775"
+EOF
+rm -f "$TMP/modprobe.log"
+PATH="$TMP/bin:$PATH" "$BIN" --check "$TMP/hwmon-ro.conf" >/dev/null 2>&1; rc1=$?
+PATH="$TMP/bin:$PATH" "$BIN" --status "$TMP/hwmon-ro.conf" >/dev/null 2>&1; rc2=$?
+chmod 644 "$TMP/sysfs/hwmon5/pwm4" "$TMP/sysfs/hwmon5/pwm4_enable"
+if [ "$rc1" = 0 ] && [ "$rc2" = 0 ] && [ ! -f "$TMP/modprobe.log" ]; then
+  ok "hwmon-pwm: --check and --status succeed on read-only sysfs without calling modprobe"
+else
+  bad "hwmon-pwm read-only check/status" "rc1=0 rc2=0 no modprobe" "rc1=$rc1 rc2=$rc2 modprobe=$(cat "$TMP/modprobe.log" 2>/dev/null)"
+fi
+
 echo "----"
 echo "controllers & sensors: $pass passed, $fail failed"
 [ "$fail" = 0 ]

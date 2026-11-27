@@ -15,7 +15,16 @@ FB_NVIDIA_SMI=${FB_NVIDIA_SMI:-timeout 10 nvidia-smi}
 FB_NVIDIA_GPUS=${FB_NVIDIA_GPUS:-}
 FB_IPMI=${FB_IPMI:-timeout 10 ipmitool}
 FB_RAW_SET_DUTY=${FB_RAW_SET_DUTY:-raw 0x0e 0x65 0 %s}
-FB_RAW_AUTO_CMD=${FB_RAW_AUTO_CMD:-raw 0x0e 0x65 1 0}
+# Only default FB_RAW_AUTO_CMD to the Huananzhi auto command when the config is
+# still using the Huananzhi duty command; never send Huananzhi bytes to another
+# vendor's BMC.
+if [ -z "${FB_RAW_AUTO_CMD+x}" ]; then
+  if [ "$FB_RAW_SET_DUTY" = "raw 0x0e 0x65 0 %s" ]; then
+    FB_RAW_AUTO_CMD="raw 0x0e 0x65 1 0"
+  else
+    FB_RAW_AUTO_CMD=""
+  fi
+fi
 
 backend_name() { echo "nvidia-nvidia-smi + ipmitool"; }
 
@@ -66,7 +75,10 @@ backend_set_duty() {
 }
 
 backend_restore_auto() {
-  [ -n "${FB_RAW_AUTO_CMD:-}" ] || return 1
+  if [ -z "${FB_RAW_AUTO_CMD:-}" ]; then
+    warn "backend '$(backend_name)': FB_RAW_AUTO_CMD is not configured for custom FB_RAW_SET_DUTY"
+    return 1
+  fi
   if [ "$DRY" = 1 ]; then log "[DRY] $FB_IPMI $FB_RAW_AUTO_CMD"; return 0; fi
   # shellcheck disable=SC2086
   $FB_IPMI $FB_RAW_AUTO_CMD >/dev/null 2>&1

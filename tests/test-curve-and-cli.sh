@@ -71,8 +71,23 @@ check_bad_curve() {
 check_bad_curve "missing colon ('55 65:55')"          "55 65:55"
 check_bad_curve "duty > 100 ('55:120')"               "55:120"
 check_bad_curve "catch-all before edge (':50 65:70')" ":50 65:70"
-check_bad_curve "duplicate duty ('55:50 65:50')"      "55:50 65:50"
 check_bad_curve "decreasing duty ('55:70 65:50')"     "55:70 65:50"
+
+# Regression #6: equal duties in adjacent bands ('50:40 60:40 :100') remain valid!
+out=$(FB_CURVE="50:40 60:40 :100" FB_TEST_TEMP=55 "$BIN" --check "$TMP/inline.conf" 2>&1); rc=$?
+if [ "$rc" = 0 ] && grep -q "duty 40%" <<<"$out"; then
+  ok "curve validation: accepts backwards-compatible equal-duty bands ('50:40 60:40 :100')"
+else
+  bad "equal-duty curve" "rc=0, duty 40%" "rc=$rc, out=$out"
+fi
+
+# Regression #5: --check rejects invalid numeric control settings (e.g. FB_FLOOR=20%)
+out=$(FB_FLOOR="20%" FB_TEST_TEMP=50 "$BIN" --check "$TMP/inline.conf" 2>&1); rc=$?
+if [ "$rc" = 2 ] && grep -q "invalid FB_FLOOR" <<<"$out"; then
+  ok "CLI --check: rejects invalid control settings (FB_FLOOR='20%') just like daemon"
+else
+  bad "CLI --check invalid FB_FLOOR" "rc=2, invalid FB_FLOOR" "rc=$rc, out=$out"
+fi
 
 # 6. FB_REASSERT=0 does not divide by zero
 rm -f "$TMP/real.log" "$TMP/state"
@@ -110,6 +125,75 @@ fi
 
 # 9. Verify setup.sh --help works non-interactively
 "$ROOT/setup.sh" --help >/dev/null 2>&1 && ok "TUI: setup.sh --help exits 0" || bad "setup.sh --help" "rc=0" "rc=$?"
+
+# 10. Regression #2, #7, #8: Wizard maps legacy custom FB_RAW_SET_DUTY -> ipmi-raw
+#     and preserves hidden settings (FB_IPMI, FB_NVIDIA_SMI, FB_TAG, FB_STATE,
+#     FB_ASROCK_SLOTS, FB_ASROCK_OTHER_DUTY, empty FB_ASROCK_PROTECTED_FANS)
+cat > "$TMP/legacy-custom.conf" <<'EOF'
+FB_BACKEND="nvidia-nvidia-smi+bmc"
+FB_NVIDIA_SMI="timeout 5 nvidia-smi"
+FB_IPMI="timeout 10 ipmitool -I lanplus -H 10.0.0.2 -U admin"
+FB_RAW_SET_DUTY="raw 0x30 0x30 0x02 0xff %s"
+FB_TAG="my-custom-tag"
+FB_STATE="/run/custom-fan.state"
+EOF
+gen_out=$(
+  bash -c '
+    set -u
+    . "$1"
+    CONF_PATH="$2"
+    load_existing_config
+    generate_config_text
+  ' _ "$ROOT/bin/gpu-fan-bridge-setup" "$TMP/legacy-custom.conf"
+)
+if grep -q '^FB_CONTROLLER="ipmi-raw"' <<<"$gen_out" \
+   && grep -q '^FB_RAW_SET_DUTY="raw 0x30 0x30 0x02 0xff %s"' <<<"$gen_out" \
+   && grep -q '^FB_IPMI="timeout 10 ipmitool -I lanplus -H 10.0.0.2 -U admin"' <<<"$gen_out" \
+   && grep -q '^FB_NVIDIA_SMI="timeout 5 nvidia-smi"' <<<"$gen_out" \
+   && grep -q '^FB_TAG="my-custom-tag"' <<<"$gen_out" \
+   && grep -q '^FB_STATE="/run/custom-fan.state"' <<<"$gen_out"; then
+  ok "TUI wizard: legacy custom FB_RAW_SET_DUTY maps to ipmi-raw & preserves FB_IPMI/SMI/TAG/STATE"
+else
+  bad "TUI legacy custom round-trip" "ipmi-raw + preserved vars" "$gen_out"
+fi
+
+# 11. Regression #3: _restore_hwmon_header restores original pwm & enable
+mkdir -p "$TMP/hwtest"
+echo "0" > "$TMP/hwtest/pwm4"
+echo "1" > "$TMP/hwtest/pwm4_enable"
+bash -c '
+  set -u
+  . "$1"
+  _restore_hwmon_header "$2/pwm4" "128" "5"
+' _ "$ROOT/bin/gpu-fan-bridge-setup" "$TMP/hwtest"
+if [ "$(cat "$TMP/hwtest/pwm4")" = "128" ] && [ "$(cat "$TMP/hwtest/pwm4_enable")" = "5" ]; then
+  ok "TUI hwmon sweep: _restore_hwmon_header restores orig pwm (128) and enable (5)"
+else
+  bad "TUI _restore_hwmon_header" "128 / 5" "$(cat "$TMP/hwtest/pwm4") / $(cat "$TMP/hwtest/pwm4_enable")"
+fi
+
+# 12. Regression #10: _asrock_restore_modes preserves CFG_ASROCK_CUSTOM_MODES
+cat > "$TMP/mock-ipmi-setup" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$TMP/setup-ipmi.log"
+EOF
+chmod +x "$TMP/mock-ipmi-setup"
+rm -f "$TMP/setup-ipmi.log"
+bash -c '
+  set -u
+  . "$1"
+  CFG_IPMI="$2"
+  CFG_ASROCK_SLOTS=16
+  CFG_ASROCK_CUSTOM_MODES="2:2"
+  _asrock_restore_modes
+' _ "$ROOT/bin/gpu-fan-bridge-setup" "$TMP/mock-ipmi-setup"
+want_arm="raw 0x3a 0xd8 0x00 0x02 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+got_arm=$(cat "$TMP/setup-ipmi.log" 2>/dev/null)
+if [ "$got_arm" = "$want_arm" ]; then
+  ok "TUI ASRock sweep: _asrock_restore_modes preserves CFG_ASROCK_CUSTOM_MODES (FAN2=0x02)"
+else
+  bad "TUI _asrock_restore_modes" "$want_arm" "$got_arm"
+fi
 
 echo "----"
 echo "curve & cli: $pass passed, $fail failed"

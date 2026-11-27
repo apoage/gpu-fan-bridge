@@ -62,8 +62,8 @@ parse_curve() {   # sets EDGE[] and DUTY[] (1-indexed) and N; rc 1 on a bad curv
       fi
       prev_edge=${EDGE[$k]}
     fi
-    if [ "${DUTY[$k]}" -le "$prev_duty" ]; then
-      warn "curve duties must ascend: $CURVE"
+    if [ "${DUTY[$k]}" -lt "$prev_duty" ]; then
+      warn "curve duties must not decrease: $CURVE"
       return 1
     fi
     prev_duty=${DUTY[$k]}

@@ -142,7 +142,11 @@ TAG=${FB_TAG:-gpu-fan-bridge}
 log()  { logger -t "$TAG" -p daemon.info "$*" 2>/dev/null || true; echo "$TAG: $*"; }
 warn() { logger -t "$TAG" -p daemon.err  "$*" 2>/dev/null || true; echo "$TAG: $*" >&2; }
 DRY=${FB_DRY:-0}
-export FB_ROOT="$ROOT"
+FB_READONLY=0
+case "$MODE" in
+  check|status|dry) FB_READONLY=1 ;;
+esac
+export FB_ROOT="$ROOT" FB_READONLY
 
 # --- load backend (inline, modular FB_SENSOR+FB_CONTROLLER, or legacy) -----
 if declare -F backend_read_temp >/dev/null 2>&1 && declare -F backend_set_duty >/dev/null 2>&1; then
@@ -198,9 +202,6 @@ fi
 
 case "$MODE" in
   failsafe)
-    if declare -F controller_check >/dev/null 2>&1; then
-      controller_check || die "controller check failed"
-    fi
     fs_duty=${FB_FAILDUTY:-100}
     is_pct "$fs_duty" || die "invalid FB_FAILDUTY='$fs_duty'"
     if backend_set_duty "$fs_duty"; then
@@ -252,6 +253,7 @@ case "$MODE" in
     ;;
 
   check)
+    validate_control_settings || exit 2
     T=""; rc=0
     T=$(backend_read_temp) || rc=$?
     case $rc in
@@ -265,7 +267,7 @@ case "$MODE" in
     (
       # shellcheck disable=SC1091
       . "$ROOT/lib/curve.sh"
-      parse_curve || exit 1
+      parse_curve || exit 2
       echo "    curve='${CURVE}' hyst=${FB_HYST:-3} fail-limit=${FB_FAIL_LIMIT:-3} fail-duty=${FB_FAILDUTY:-100} floor=${FB_FLOOR:-0}"
       d=$(curve_target "$T")
       [ "$d" -lt "${FB_FLOOR:-0}" ] && d=${FB_FLOOR:-0}

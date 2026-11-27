@@ -88,8 +88,9 @@ _hwmon_resolve_channel() {
 
 _hwmon_try_modprobe() {
   [ "$_HWMON_PROBED" = 0 ] && [ -n "${FB_HWMON_MODPROBE:-}" ] || return 1
+  # Never mutate kernel modules during read-only inspection or dry runs.
+  [ "${DRY:-0}" = 1 ] || [ "${FB_READONLY:-0}" = 1 ] && return 1
   _HWMON_PROBED=1
-  [ "${DRY:-0}" = 1 ] && return 1
   if command -v modprobe >/dev/null 2>&1; then
     # shellcheck disable=SC2086
     modprobe $FB_HWMON_MODPROBE >/dev/null 2>&1 && sleep 1 && return 0
@@ -118,8 +119,9 @@ _hwmon_auto_enable_for() {
   esac
 }
 
-_hwmon_validate_channels() {
-  local spec path
+# Hard safety & config policy checks (never depend on sysfs availability).
+_hwmon_check_policy() {
+  local spec
   if [ -z "${FB_HWMON_CHANNELS:-}" ]; then
     warn "hwmon-pwm: FB_HWMON_CHANNELS is empty — pin your GPU fan header(s) (e.g. FB_HWMON_CHANNELS=\"nct6798:pwm4\") or run 'gpu-fan-bridge --setup'"
     return 1
@@ -133,6 +135,14 @@ _hwmon_validate_channels() {
       warn "hwmon-pwm: REFUSING to drive '${spec}' — it is listed in FB_HWMON_PROTECTED (${FB_HWMON_PROTECTED})"
       return 1
     fi
+  done
+  return 0
+}
+
+_hwmon_validate_channels() {
+  local spec path
+  _hwmon_check_policy || return 1
+  for spec in $FB_HWMON_CHANNELS; do
     if ! path=$(_hwmon_resolve_channel "$spec"); then
       if _hwmon_try_modprobe && path=$(_hwmon_resolve_channel "$spec"); then
         :
@@ -141,7 +151,9 @@ _hwmon_validate_channels() {
         return 1
       fi
     fi
-    if [ "${DRY:-0}" != 1 ] && [ ! -w "$path" ]; then
+    # Read-only commands (--check, --status, --dry) must work for non-root users
+    # without requiring write access to /sys/class/hwmon.
+    if [ "${DRY:-0}" != 1 ] && [ "${FB_READONLY:-0}" != 1 ] && [ ! -w "$path" ]; then
       warn "hwmon-pwm: '${path}' is not writable (run as root or check permissions)"
       return 1
     fi
@@ -166,15 +178,31 @@ _hwmon_duty_to_raw() {
 controller_set_duty() {    # $1 = duty percent (0..100); rc 0 on success
   local duty=$1 raw spec path en_path rc=0
   is_pct "$duty" || { warn "hwmon-pwm: invalid duty '$duty'"; return 1; }
-  _hwmon_validate_channels || return 1
+  # Always enforce hard safety policy (protected headers, non-empty list) before writing,
+  # but DO NOT abort all headers if one channel is missing/unwritable — keep driving
+  # every healthy channel so fail-safe 100% still reaches working fans.
+  _hwmon_check_policy || return 1
   raw=$(_hwmon_duty_to_raw "$duty")
 
   for spec in $FB_HWMON_CHANNELS; do
-    path=$(_hwmon_resolve_channel "$spec") || { rc=1; continue; }
+    if ! path=$(_hwmon_resolve_channel "$spec"); then
+      if _hwmon_try_modprobe && path=$(_hwmon_resolve_channel "$spec"); then
+        :
+      else
+        warn "hwmon-pwm: cannot resolve channel '${spec}' under ${FB_HWMON_SYSFS} (skipping, continuing remaining channels)"
+        rc=1
+        continue
+      fi
+    fi
     en_path="${path}_enable"
     if [ "${DRY:-0}" = 1 ]; then
       [ -e "$en_path" ] && log "[DRY] echo ${FB_HWMON_ENABLE_MANUAL} > ${en_path} (${spec})"
       log "[DRY] echo ${raw} > ${path} (${spec}, ${duty}%)"
+      continue
+    fi
+    if [ ! -w "$path" ]; then
+      warn "hwmon-pwm: '${path}' is not writable (skipping, continuing remaining channels)"
+      rc=1
       continue
     fi
     if [ -w "$en_path" ]; then

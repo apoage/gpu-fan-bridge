@@ -52,17 +52,21 @@ REASSERT=${FB_REASSERT:-12}         # re-write the duty every N good ticks (0 = 
 ONCE=${FB_ONCE:-0}
 ON_EXIT=${FB_ON_EXIT:-keep}         # keep | auto | failsafe
 
-# Validate numeric settings before touching hardware.
-is_udec "$INTERVAL" || { warn "invalid FB_INTERVAL='$INTERVAL'"; exit 2; }
-is_uint "$HYST"     || { warn "invalid FB_HYST='$HYST'"; exit 2; }
-is_uint "$FAIL_LIMIT" && [ "$FAIL_LIMIT" -ge 1 ] || { warn "invalid FB_FAIL_LIMIT='$FAIL_LIMIT' (must be >= 1)"; exit 2; }
-is_pct  "$FAILDUTY" || { warn "invalid FB_FAILDUTY='$FAILDUTY' (must be 0..100)"; exit 2; }
-is_pct  "$FLOOR"    || { warn "invalid FB_FLOOR='$FLOOR' (must be 0..100)"; exit 2; }
-is_uint "$REASSERT" || { warn "invalid FB_REASSERT='$REASSERT'"; exit 2; }
-case "$ON_EXIT" in
-  keep|auto|failsafe) ;;
-  *) warn "invalid FB_ON_EXIT='$ON_EXIT' (must be keep, auto, or failsafe)"; exit 2 ;;
-esac
+# Validate numeric and enum settings before touching hardware.
+if declare -F validate_control_settings >/dev/null 2>&1; then
+  validate_control_settings || exit 2
+else
+  is_udec "$INTERVAL" || { warn "invalid FB_INTERVAL='$INTERVAL'"; exit 2; }
+  is_uint "$HYST"     || { warn "invalid FB_HYST='$HYST'"; exit 2; }
+  is_uint "$FAIL_LIMIT" && [ "$FAIL_LIMIT" -ge 1 ] || { warn "invalid FB_FAIL_LIMIT='$FAIL_LIMIT' (must be >= 1)"; exit 2; }
+  is_pct  "$FAILDUTY" || { warn "invalid FB_FAILDUTY='$FAILDUTY' (must be 0..100)"; exit 2; }
+  is_pct  "$FLOOR"    || { warn "invalid FB_FLOOR='$FLOOR' (must be 0..100)"; exit 2; }
+  is_uint "$REASSERT" || { warn "invalid FB_REASSERT='$REASSERT'"; exit 2; }
+  case "$ON_EXIT" in
+    keep|auto|failsafe) ;;
+    *) warn "invalid FB_ON_EXIT='$ON_EXIT' (must be keep, auto, or failsafe)"; exit 2 ;;
+  esac
+fi
 
 CURVE=${FB_CURVE:-"55:35 65:55 70:70 :85"}
 
